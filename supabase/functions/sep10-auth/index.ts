@@ -88,12 +88,12 @@ function requireEnv(name: string): string {
   return value;
 }
 
-// Same situation as reminders/index.ts and sms-opt-out/index.ts: the real
-// Supabase-backed findOrCreateUserByStellarAddress isn't wired up here,
-// because doing so against an unverified live schema/client shape would be
-// guessing, not building. The challenge build/verify (stellar-webauth.ts)
-// and JWT issuance (supabase-jwt.ts) are fully, cryptographically tested;
-// the DB lookup/insert is not written yet - see README.md.
+// The real Supabase-backed findOrCreateUserByStellarAddress isn't wired up
+// here, because doing so against an unverified live schema/client shape
+// would be guessing, not building. The challenge build/verify
+// (stellar-webauth.ts) and JWT issuance (supabase-jwt.ts) are fully,
+// cryptographically tested; the DB lookup/insert is not written yet - see
+// README.md and issue #1 (deploy to a real Supabase project).
 if (import.meta.main) {
   throw new Error(
     "sep10-auth: no live Deps implementation wired up yet - needs a real Supabase project (see README.md). " +

@@ -1,17 +1,18 @@
 // Idempotent payment-order state machine (PRD Prompt 2.1). Pure: no DB, no
-// network, no Deno-specific APIs - fully unit-testable, same house style as
-// reminders/logic.ts. The future Edge Function that actually writes
-// payment_orders rows (Prompt 2.2, VTpass integration - not built yet)
-// calls transition() before issuing an UPDATE, and refuses to write at all
-// when the result is a rejection, rather than writing whatever status it
-// was told to.
+// network, no Deno-specific APIs - fully unit-testable. The future Edge
+// Function that actually writes payment_orders rows (VTpass integration -
+// not built yet, see issue #4) calls transition() before issuing an UPDATE,
+// and refuses to write at all when the result is a rejection, rather than
+// writing whatever status it was told to.
 //
-// PRD-specified legal path: quote -> funded -> paying -> (paid | failed),
-// failed -> refunded. Notably NOT modeled: paid -> refunded. The PRD's own
-// Prompt 2.1 only names the five transitions below; a post-payment refund
-// path isn't specified anywhere in the PRD, so it isn't invented here -
-// if that turns out to be needed, it's a new decision (and a new
-// migration/test), not something to guess at now.
+// Legal path: quote -> funded -> paying -> (paid | failed),
+// failed -> refunded. Notably NOT modeled: paid -> refunded - and that
+// holds up post-pivot: the refund scenario that actually matters
+// (on-chain payment confirmed, then VTpass fails - see issue #8) lands in
+// `failed`, never `paid`, so the existing failed -> refunded transition
+// already covers it. `paid` means VTpass itself succeeded; a refund after
+// a genuinely-successful biller payment would be a dispute/chargeback
+// concept this product deliberately doesn't model on-chain.
 export type PaymentOrderStatus = "quote" | "funded" | "paying" | "paid" | "failed" | "refunded";
 
 const LEGAL_TRANSITIONS: Record<PaymentOrderStatus, readonly PaymentOrderStatus[]> = {
