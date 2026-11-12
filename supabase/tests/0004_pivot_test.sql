@@ -55,8 +55,8 @@ reset role;
 
 -- --- biller_settlements: public read, no client write --------------------
 set role service_role;
-insert into public.biller_settlements (biller_code, asset_code, settlement_address)
-values ('ikeja-electric', 'USDC', 'GSETTLEMENT00000000000000000000000000000000000000000000');
+insert into public.biller_settlements (onchain_biller_id, asset_code, settlement_address)
+values ('ikeja_electric', 'USDC', 'GSETTLEMENT00000000000000000000000000000000000000000000');
 reset role;
 
 set role authenticated;
@@ -69,8 +69,8 @@ begin
   if n <> 1 then raise exception 'biller_settlements should be readable by any authenticated user, saw %', n; end if;
 
   begin
-    insert into public.biller_settlements (biller_code, asset_code, settlement_address)
-    values ('fake-biller', 'USDC', 'GATTACKER000000000000000000000000000000000000000000000');
+    insert into public.biller_settlements (onchain_biller_id, asset_code, settlement_address)
+    values ('fake_biller', 'USDC', 'GATTACKER000000000000000000000000000000000000000000000');
     raise exception 'ordinary users must not be able to write biller_settlements - this is how a payment could get silently redirected';
   exception
     when insufficient_privilege then
@@ -79,14 +79,14 @@ begin
 end $$;
 reset role;
 
--- --- biller_settlements: (biller_code, asset_code) uniqueness ------------
+-- --- biller_settlements: (onchain_biller_id, asset_code) uniqueness ------------
 set role service_role;
 do $$
 begin
   begin
-    insert into public.biller_settlements (biller_code, asset_code, settlement_address)
-    values ('ikeja-electric', 'USDC', 'GDIFFERENTADDRESS000000000000000000000000000000000000');
-    raise exception 'a second settlement address for the same (biller_code, asset_code) must be rejected, not silently accepted - that would be ambiguous about where funds go';
+    insert into public.biller_settlements (onchain_biller_id, asset_code, settlement_address)
+    values ('ikeja_electric', 'USDC', 'GDIFFERENTADDRESS000000000000000000000000000000000000');
+    raise exception 'a second settlement address for the same (onchain_biller_id, asset_code) must be rejected, not silently accepted - that would be ambiguous about where funds go';
   exception
     when unique_violation then
       null; -- expected

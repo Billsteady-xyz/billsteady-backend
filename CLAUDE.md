@@ -51,14 +51,20 @@ This repo is one of four:
 - Plan first, write a failing test, implement, run checks, show output, commit.
 
 ## Current phase
-`0004_pivot.sql` + SEP-10 auth + VTpass bill verification + the contract
-event indexer/orchestration are written and tested (43 Deno tests), schema
-+ RLS verified against a throwaway native Postgres cluster (no Docker on
-this machine) — all four migrations and three RLS test files run together.
-See README.md for exactly what is and isn't proven, and what's still
-provisional (the on-chain event shape, until billsteady-contracts/router's
-README confirms it).
+`0005_billers_and_quotes.sql`, the `api` Edge Function (HTTP routes +
+PostgREST store + Stellar RPC verifier), SEP-10 login wiring, VTpass bill
+verification and the contract event indexer/orchestration are written and
+tested (102 Deno tests). Schema + RLS verified against a throwaway native
+Postgres cluster (no Docker on this machine): all five migrations and four
+RLS/schema test files run together.
 
-Blocked on external accounts: a Supabase project, a VTpass sandbox account.
-No Termii account needed anymore for login (SEP-10 replaced it); optional
-SMS payment receipts are a possible future use for Termii, not built.
+Settlement is deliberately incomplete: with `BILLSTEADY_DEMO_MODE=true`,
+verify/pay are stubs; otherwise verification is real but payment settlement
+returns a recorded failure (VTpass `/pay` needs a payer phone this order
+does not carry). See README.md for the endpoint table and exactly what is
+and isn't proven.
+
+Blocked on external accounts: a Supabase project (so the PostgREST query
+strings and self-issued JWT can be exercised live) and a VTpass sandbox
+account. No Termii account needed for login (SEP-10 replaced it); optional
+SMS payment receipts are a possible future use, not built.

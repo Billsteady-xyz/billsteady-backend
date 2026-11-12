@@ -5,6 +5,8 @@
 import { Keypair } from "npm:@stellar/stellar-sdk@13";
 import { buildChallenge, verifyChallenge } from "../_shared/stellar-webauth.ts";
 import { issueSessionJwt } from "../_shared/supabase-jwt.ts";
+import { createPostgrestClient } from "../_shared/supabase-rest.ts";
+import { createUserStore } from "../_shared/user-store.ts";
 
 export interface Deps {
   serverSecret: string;
@@ -88,17 +90,29 @@ function requireEnv(name: string): string {
   return value;
 }
 
-// The real Supabase-backed findOrCreateUserByStellarAddress isn't wired up
-// here, because doing so against an unverified live schema/client shape
-// would be guessing, not building. The challenge build/verify
-// (stellar-webauth.ts) and JWT issuance (supabase-jwt.ts) are fully,
-// cryptographically tested; the DB lookup/insert is not written yet - see
-// README.md and issue #1 (deploy to a real Supabase project).
+// Live composition. The DB write is a single upsert on
+// users.stellar_address (see _shared/user-store.ts); it is still
+// unverified against a real Supabase/PostgREST deployment because none has
+// been provisioned - see README.md and issue #1.
 if (import.meta.main) {
-  throw new Error(
-    "sep10-auth: no live Deps implementation wired up yet - needs a real Supabase project (see README.md). " +
-      "Challenge build/verify and JWT issuance are fully tested; the user lookup/creation DB write is not.",
-  );
+  const client = createPostgrestClient({
+    url: requireEnv("SUPABASE_URL"),
+    serviceRoleKey: requireEnv("SUPABASE_SERVICE_ROLE_KEY"),
+  });
+  const users = createUserStore(client);
+
+  const deps: Deps = {
+    serverSecret: requireEnv("SEP10_SERVER_SECRET"),
+    homeDomain: Deno.env.get("SEP10_HOME_DOMAIN") ?? "billsteady.app",
+    webAuthDomain: requireEnv("SEP10_WEB_AUTH_DOMAIN"),
+    networkPassphrase: Deno.env.get("SEP10_NETWORK_PASSPHRASE") ?? "Test SDF Network ; September 2015",
+    jwtSecret: requireEnv("SESSION_JWT_SECRET"),
+    jwtIssuer: Deno.env.get("SESSION_JWT_ISSUER") ?? "billsteady",
+    jwtTtlSeconds: Number(Deno.env.get("SESSION_JWT_TTL_SECONDS") ?? "3600"),
+    findOrCreateUserByStellarAddress: (address) => users.findOrCreateUserByStellarAddress(address),
+  };
+
+  Deno.serve((req) => handleRequest(req, deps));
 }
 
 export { requireEnv };

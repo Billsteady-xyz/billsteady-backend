@@ -17,8 +17,14 @@ export interface PaymentOrderRow {
   id: string;
   status: PaymentOrderStatus;
   userId: string;
+  /** VTpass serviceID of the biller (e.g. 'ikeja-electric'), which is what
+   * payViaVtpass needs - NOT the Symbol-safe on-chain id. */
   billerId: string;
+  billerName: string;
+  customerRef: string;
   amountKobo: number;
+  assetCode: "XLM" | "USDC";
+  assetAmountStroops: bigint;
 }
 
 export interface VtpassPayResult {

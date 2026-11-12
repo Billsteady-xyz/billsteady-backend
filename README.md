@@ -58,14 +58,13 @@ after that pivot; the prior naira-planner version is still in git history
   a real VTpass account (none exists yet — billsteady-backend issue #4).
 - **`supabase/functions/_shared/payment-event-indexer.ts`** — parses a
   `BillPaymentRouter.pay()` success event from Stellar RPC's `getEvents`
-  shape. **Provisional**: billsteady-contracts' `router/` contract was
-  being built in a parallel session and its README (the real source of
-  truth for the event shape) didn't exist yet when this was written. Built
-  against the shape specified in the coordinating session's own directive
-  to that session (topic `("bill_paid",)`, data `(payer, biller_id,
-  order_ref, amount)`), isolated in one small function specifically so it's
-  a one-file fix once that README exists — diff and fix on sight if it
-  differs.
+  shape. Checked against the soroban-sdk-generated snapshot in
+  `billsteady-contracts/router/test_snapshots/`: topics are
+  `["bill_paid", payer, biller_id]` and the event data is a field-name-keyed
+  map `{ order_ref, amount }` — not an ordered array. Both earlier versions
+  of this parser (1 topic/4 data, then 2-element array data) would have
+  silently rejected every real payment; the tests now build events with the
+  SDK's own encoder so that class of mistake cannot recur unnoticed.
 - **`supabase/functions/_shared/payment-orchestration.ts`** — the rule that
   makes this honestly non-custodial: VTpass is never called until the
   matching on-chain payment is confirmed and `payment_orders.status` is
@@ -80,14 +79,66 @@ after that pivot; the prior naira-planner version is still in git history
   version (`quote → funded → paying → paid|failed`, `failed → refunded`);
   only what each state *means* changed (`funded` now specifically means
   "on-chain payment confirmed," not "naira cash available").
+- **`supabase/migrations/0005_billers_and_quotes.sql`** — a public
+  `billers` catalogue keyed by VTpass `service_id`, with a separate
+  Symbol-safe `onchain_biller_id` (VTpass ids contain hyphens, which a
+  Soroban Symbol cannot); `payment_orders` now references that real biller
+  identity instead of the old `saved_billers` uuid, and stores the locked
+  quote (`asset_amount_stroops`, `rate_ngn_per_asset`,
+  `rate_locked_at`, `expires_at`) plus a generated `order_ref_hex` for
+  simple PostgREST lookups.
+- **`supabase/functions/_shared/api-handler.ts`** — the HTTP API, as one
+  Edge Function with a small router (`GET /billers`, `POST /bills/verify`,
+  `POST /payment-orders`, `GET /payment-orders`,
+  `POST /payment-orders/:id/onchain-confirmed`). Two invariants are
+  enforced here, not left to the client: the server owns the quote (rate,
+  stroops, 32-byte `order_ref`, expiry), and the server verifies the
+  on-chain payment itself — a client `txHash` is only a lookup key.
+- **`supabase/functions/_shared/supabase-db.ts`** — the PostgREST-backed
+  store. Every status transition is a conditional UPDATE
+  (`status = <expected from>`); a zero-row update is an `OrderRaceError`,
+  and the handler returns the winner's order instead of settling twice.
+  `asset_amount_stroops` is cast to text on the way out and sent as a
+  string on the way in, so a 38-digit numeric never passes through a
+  lossy JS number.
+- **`supabase/functions/_shared/stellar-rpc.ts`** — turns a tx hash into
+  verified evidence: `getTransaction` must report `SUCCESS`, then
+  `getEvents` for that ledger is filtered to the router contract and
+  matched by tx hash, and the base64 ScVals are decoded with the SDK's
+  own `scValToNative` before `parseBillPaidEvent` sees them.
+- **`supabase/functions/_shared/user-store.ts`** — the one DB write SEP-10
+  login needs: an upsert on `users.stellar_address`, so two first-time
+  logins from the same wallet cannot race into two users.
+- **`supabase/functions/api/index.ts` + `sep10-auth/index.ts`** — the live
+  composition roots (env → store/RPC/VTpass/rates → handler → `Deno.serve`).
+  Settlement mode is explicit: `BILLSTEADY_DEMO_MODE=true` gives stub
+  verify/pay; otherwise VTpass keys are required for verification, and
+  settlement returns a recorded failure because `/pay` needs a payer phone
+  this order does not carry. A real on-chain payment with a failed
+  settlement lands in `failed` (refund owed), never `paid`.
+
+### HTTP surface (the `api` function)
+
+All routes require `Authorization: Bearer <session JWT>` except `OPTIONS`.
+
+| Method | Path | Body | Notes |
+| --- | --- | --- | --- |
+| GET | `/billers` | — | Public catalogue: `serviceId` (VTpass), `onchainBillerId` (Symbol), category, display name, customer-ref label, demo amount |
+| POST | `/bills/verify` | `{ billerId, customerRef }` | VTpass verify; returns `customerName`, `amountKobo` (nullable when the payer chooses) |
+| POST | `/payment-orders` | `{ billerId, customerRef, amountKobo, assetCode, stellarAddress, idempotencyKey }` | Creates a quote. The server generates the rate, stroops, `orderRefHex` and expiry; replaying the key returns the same order |
+| GET | `/payment-orders` | — | The caller's 50 most recent orders |
+| POST | `/payment-orders/:id/onchain-confirmed` | `{ txHash }` | Verifies the on-chain event (payer, biller, order_ref, amount ≥ quote), marks funded, then settles |
+
+`assetAmountStroops` is a decimal string on the wire, never a JS number.
 
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All four migrations and all three RLS test files
+work here. All five migrations and all four RLS/schema test files
 (`0001_core_rls_test.sql`, `0003_payment_orders_test.sql`,
-`0004_pivot_test.sql`) were run together, in sequence, for real, against a
-throwaway native PostgreSQL 15 cluster with a stand-in `auth` schema/roles —
+`0004_pivot_test.sql`, `0005_billers_and_quotes_test.sql`) were run
+together, in sequence, for real, against a throwaway native PostgreSQL 15
+cluster with a stand-in `auth` schema/roles —
 **this time committed to the repo**
 (`supabase/tests/_stub_auth_schema.sql`) instead of living only in `/tmp`
 like in prior sessions, so it doesn't have to be reconstructed from scratch
@@ -112,12 +163,26 @@ local Postgres (those extensions aren't installable without Docker) — moot
 now, since `0004_pivot.sql` drops the `reminders` table those statements
 were scheduling against anyway.
 
+The Deno suite is now 102 tests (`deno test --allow-net --allow-env
+supabase/functions/`) and covers the HTTP routes, the store's conditional
+transitions and idempotent replay, RPC decoding against
+soroban-sdk-encoded events, and the SEP-10 user upsert — all with
+in-memory fakes, no network.
+
 **Not verified, stated plainly:**
-- Nothing against a real `supabase start` or hosted project.
+- Nothing against a real `supabase start` or hosted project. The PostgREST
+  query strings and the self-issued session JWT are the parts most likely
+  to need adjustment on first contact with a live deployment.
 - Whether Supabase's real PostgREST deployment accepts the self-issued
   session JWT (a documented pattern, not yet confirmed live).
-- VTpass's actual API shape (no sandbox account).
-- The contract event shape (provisional, see above).
+- VTpass's actual API shape (no sandbox account). Bill verification is
+  implemented against the documented shape; payment settlement is not
+  implemented at all.
+- The contract event shape against a *live* testnet deployment. The parser
+  now matches the real `#[contractevent]` encoding in
+  `billsteady-contracts/router/test_snapshots/` (topic
+  `["bill_paid", payer, biller_id]`, data a name-keyed map), and the RPC
+  decoder is tested against events built with the same SDK encoding.
 - Any real on-chain payment flowing through this backend end to end.
 
 ### Closed/updated issues from the pre-pivot backlog

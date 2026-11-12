@@ -1,0 +1,688 @@
+import { assert, assertEquals } from "jsr:@std/assert@1";
+import {
+  type ApiDeps,
+  type Biller,
+  type BillVerification,
+  type CreateOrderInput,
+  type CreateOrderResult,
+  type PaymentOrder,
+  ApiError,
+  handleApiRequest,
+  routePath,
+} from "./api-handler.ts";
+import type { BillPaidEvent } from "./payment-event-indexer.ts";
+import type { VtpassPayResult } from "./payment-orchestration.ts";
+import { issueSessionJwt } from "./supabase-jwt.ts";
+import { OrderRaceError } from "./errors.ts";
+
+const JWT_SECRET = "test-jwt-secret-not-a-real-one";
+
+const IKEJA: Biller = {
+  serviceId: "ikeja-electric",
+  onchainBillerId: "ikeja_electric",
+  category: "electricity",
+  displayName: "Ikeja Electric",
+  customerRefLabel: "Meter number",
+  demoAmountKobo: 500000,
+};
+
+const MTN: Biller = {
+  serviceId: "mtn",
+  onchainBillerId: "mtn",
+  category: "airtime",
+  displayName: "MTN airtime",
+  customerRefLabel: "Phone number",
+  demoAmountKobo: 100000,
+};
+
+const USER_A = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" };
+const USER_B = { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", address: "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" };
+
+function orderRef(byte = 0x11): Uint8Array {
+  return new Uint8Array(32).fill(byte);
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+function eventFor(refHex = "11".repeat(32), overrides: Partial<BillPaidEvent> = {}): BillPaidEvent {
+  return {
+    payer: USER_A.address,
+    billerId: "ikeja_electric",
+    orderRef: hexToBytes(refHex),
+    amountStroops: 123_333_334n,
+    ...overrides,
+  };
+}
+
+interface FakeState {
+  orders: PaymentOrder[];
+  owners: Map<string, string>;
+  idempotency: Map<string, { order: PaymentOrder; input: CreateOrderInput }>;
+  events: Map<string, BillPaidEvent>;
+  calls: string[];
+}
+
+interface FakeOptions {
+  billers?: Biller[];
+  rates?: { xlmToNgn: number; usdcToNgn: number };
+  now?: Date;
+  quoteTtlSeconds?: number;
+  verify?: (biller: Biller, customerRef: string) => Promise<BillVerification>;
+  events?: Map<string, BillPaidEvent>;
+  payResult?: VtpassPayResult | { error: string };
+}
+
+function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
+  const state: FakeState = {
+    orders: [],
+    owners: new Map(),
+    idempotency: new Map(),
+    events: opts.events ?? new Map(),
+    calls: [],
+  };
+  const billers = opts.billers ?? [IKEJA, MTN];
+  const now = opts.now ?? new Date("2026-11-11T10:00:00.000Z");
+  let refCounter = 0;
+
+  const deps: ApiDeps = {
+    jwtSecret: JWT_SECRET,
+    now: () => now,
+    quoteTtlSeconds: opts.quoteTtlSeconds ?? 600,
+    // Unique per call, like the real crypto.getRandomValues-based generator -
+    // two orders must never share an order_ref (the DB enforces UNIQUE too).
+    generateOrderRef: () => orderRef(++refCounter),
+    listBillers: async () => billers,
+    getBillerByServiceId: async (id) => billers.find((b) => b.serviceId === id) ?? null,
+    verifyBillerCustomer: opts.verify ??
+      (async (biller, customerRef) => ({
+        customerName: `Verified ${customerRef}`,
+        amountKobo: biller.demoAmountKobo,
+      })),
+    getRates: async () => opts.rates ?? { xlmToNgn: 3500, usdcToNgn: 1500 },
+    verifyOnchainPayment: async (txHash) => {
+      const event = state.events.get(txHash);
+      if (!event) throw new ApiError(400, "transaction not found on-chain", "onchain_verification_failed");
+      return event;
+    },
+
+    async createOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
+      const existing = state.idempotency.get(input.idempotencyKey);
+      if (existing) {
+        const same =
+          existing.input.userId === input.userId &&
+          existing.input.biller.serviceId === input.biller.serviceId &&
+          existing.input.customerRef === input.customerRef &&
+          existing.input.amountKobo === input.amountKobo &&
+          existing.input.assetCode === input.assetCode &&
+          existing.input.stellarAddress === input.stellarAddress;
+        if (!same) throw new ApiError(409, "idempotency key reused with different terms", "idempotency_conflict");
+        return { order: existing.order, created: false };
+      }
+
+      const order: PaymentOrder = {
+        id: crypto.randomUUID(),
+        status: "quote",
+        billerServiceId: input.biller.serviceId,
+        onchainBillerId: input.biller.onchainBillerId,
+        billerName: input.biller.displayName,
+        customerRef: input.customerRef,
+        amountKobo: input.amountKobo,
+        assetCode: input.assetCode,
+        assetAmountStroops: input.assetAmountStroops,
+        rateNgnPerAsset: input.rateNgnPerAsset,
+        orderRefHex: Array.from(input.orderRef).map((b) => b.toString(16).padStart(2, "0")).join(""),
+        stellarAddress: input.stellarAddress,
+        onchainTxHash: null,
+        providerRef: null,
+        failureReason: null,
+        createdAt: now.toISOString(),
+        expiresAt: input.expiresAt.toISOString(),
+      };
+      state.orders.push(order);
+      state.owners.set(order.id, input.userId);
+      state.idempotency.set(input.idempotencyKey, { order, input });
+      return { order, created: true };
+    },
+
+    async listOrders(userId: string, limit: number) {
+      return state.orders.filter((o) => state.owners.get(o.id) === userId).slice(0, limit);
+    },
+
+    async getOrderForUser(orderId: string, userId: string) {
+      const order = state.orders.find((o) => o.id === orderId);
+      return order && state.owners.get(order.id) === userId ? order : null;
+    },
+
+    async findOrderByTxHash(txHash: string) {
+      return state.orders.find((o) => o.onchainTxHash === txHash) ?? null;
+    },
+
+    orchestration: {
+      async getOrderByOrderRefHex(hex: string) {
+        const order = state.orders.find((o) => o.orderRefHex === hex);
+        if (!order) return null;
+        return {
+          id: order.id,
+          status: order.status,
+          userId: state.owners.get(order.id) ?? "",
+          billerId: order.billerServiceId,
+          billerName: order.billerName,
+          customerRef: order.customerRef,
+          amountKobo: order.amountKobo,
+          assetCode: order.assetCode,
+          assetAmountStroops: order.assetAmountStroops,
+        };
+      },
+      async markOrderFunded(id: string, txHash: string) {
+        state.calls.push(`markOrderFunded(${id})`);
+        const order = state.orders.find((o) => o.id === id)!;
+        order.status = "funded";
+        order.onchainTxHash = txHash;
+      },
+      async markOrderPaying(id: string) {
+        state.calls.push(`markOrderPaying(${id})`);
+        state.orders.find((o) => o.id === id)!.status = "paying";
+      },
+      async payViaVtpass(order) {
+        state.calls.push(`payViaVtpass(${order.id})`);
+        return opts.payResult ?? { providerRef: "stub-provider-ref", receipt: { mode: "stub" } };
+      },
+      async markOrderPaid(id: string, result: VtpassPayResult) {
+        state.calls.push(`markOrderPaid(${id})`);
+        const order = state.orders.find((o) => o.id === id)!;
+        order.status = "paid";
+        order.providerRef = result.providerRef;
+      },
+      async markOrderFailed(id: string, reason: string) {
+        state.calls.push(`markOrderFailed(${id})`);
+        const order = state.orders.find((o) => o.id === id)!;
+        order.status = "failed";
+        order.failureReason = reason;
+      },
+    },
+  };
+
+  return { deps, state };
+}
+
+async function tokenFor(user: { id: string; address: string }): Promise<string> {
+  return await issueSessionJwt({
+    userId: user.id,
+    stellarAddress: user.address,
+    issuer: "billsteady-test",
+    secret: JWT_SECRET,
+    ttlSeconds: 3600,
+  });
+}
+
+function apiRequest(
+  method: string,
+  path: string,
+  opts: { token?: string; body?: unknown } = {},
+): Request {
+  const headers: Record<string, string> = {};
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  return new Request(`http://localhost/functions/v1/api${path}`, {
+    method,
+    headers,
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  });
+}
+
+async function createOrderFor(
+  deps: ApiDeps,
+  token: string,
+  overrides: Record<string, unknown> = {},
+): Promise<PaymentOrder> {
+  const res = await handleApiRequest(
+    apiRequest("POST", "/payment-orders", {
+      token,
+      body: {
+        billerId: "ikeja-electric",
+        customerRef: "04521",
+        amountKobo: 1850000,
+        assetCode: "USDC",
+        stellarAddress: USER_A.address,
+        idempotencyKey: `key-${crypto.randomUUID()}`,
+        ...overrides,
+      },
+    }),
+    deps,
+  );
+  assert(res.status === 200 || res.status === 201, `expected 200/201, got ${res.status}`);
+  return await res.json();
+}
+
+Deno.test("routePath: strips the Supabase function prefix, with or without /functions/v1", () => {
+  assertEquals(routePath("/functions/v1/api/billers"), "/billers");
+  assertEquals(routePath("/api/billers"), "/billers");
+  assertEquals(routePath("/billers"), "/billers");
+  assertEquals(routePath("/functions/v1/api"), "/");
+  // A route that merely contains "api" must not be mangled.
+  assertEquals(routePath("/payment-orders/api-thing"), "/payment-orders/api-thing");
+});
+
+Deno.test("OPTIONS: CORS preflight succeeds without a token", async () => {
+  const { deps } = fakeDeps();
+  const res = await handleApiRequest(apiRequest("OPTIONS", "/billers"), deps);
+  assertEquals(res.status, 204);
+  assertEquals(res.headers.get("access-control-allow-origin"), "*");
+  assert(res.headers.get("access-control-allow-methods")?.includes("POST"));
+});
+
+Deno.test("auth: every route rejects a missing or invalid session", async () => {
+  const { deps } = fakeDeps();
+
+  const noToken = await handleApiRequest(apiRequest("GET", "/billers"), deps);
+  assertEquals(noToken.status, 401);
+
+  const wrongSecret = await issueSessionJwt({
+    userId: USER_A.id,
+    stellarAddress: USER_A.address,
+    issuer: "x",
+    secret: "the-wrong-secret",
+    ttlSeconds: 3600,
+  });
+  const bad = await handleApiRequest(apiRequest("GET", "/billers", { token: wrongSecret }), deps);
+  assertEquals(bad.status, 401);
+  assertEquals((await bad.json()).code, "unauthorized");
+});
+
+Deno.test("GET /billers: returns the catalogue, including both ids", async () => {
+  const { deps } = fakeDeps();
+  const res = await handleApiRequest(apiRequest("GET", "/billers", { token: await tokenFor(USER_A) }), deps);
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.length, 2);
+  assertEquals(body[0].serviceId, "ikeja-electric");
+  assertEquals(body[0].onchainBillerId, "ikeja_electric");
+});
+
+Deno.test("POST /bills/verify: verifies a customer reference against the biller", async () => {
+  const { deps } = fakeDeps();
+  const res = await handleApiRequest(
+    apiRequest("POST", "/bills/verify", {
+      token: await tokenFor(USER_A),
+      body: { billerId: "ikeja-electric", customerRef: "04521" },
+    }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.billerName, "Ikeja Electric");
+  assertEquals(body.customerRef, "04521");
+  assertEquals(body.amountKobo, 500000);
+});
+
+Deno.test("POST /bills/verify: unknown biller is a 404, not a VTpass call", async () => {
+  let called = false;
+  const { deps } = fakeDeps({
+    verify: async () => {
+      called = true;
+      return { customerName: "x", amountKobo: 1 };
+    },
+  });
+  const res = await handleApiRequest(
+    apiRequest("POST", "/bills/verify", {
+      token: await tokenFor(USER_A),
+      body: { billerId: "not-a-biller", customerRef: "1" },
+    }),
+    deps,
+  );
+  assertEquals(res.status, 404);
+  assertEquals(called, false);
+});
+
+Deno.test("POST /payment-orders: the server owns the quote (rate, stroops, order_ref, expiry)", async () => {
+  const now = new Date("2026-11-11T10:00:00.000Z");
+  const { deps } = fakeDeps({ now, quoteTtlSeconds: 600 });
+  const token = await tokenFor(USER_A);
+
+  const res = await handleApiRequest(
+    apiRequest("POST", "/payment-orders", {
+      token,
+      body: {
+        billerId: "ikeja-electric",
+        customerRef: "04521",
+        amountKobo: 1850000,
+        assetCode: "USDC",
+        stellarAddress: USER_A.address,
+        idempotencyKey: "order-1",
+      },
+    }),
+    deps,
+  );
+
+  assertEquals(res.status, 201);
+  const order = await res.json();
+  assertEquals(order.status, "quote");
+  assertEquals(order.billerServiceId, "ikeja-electric");
+  assertEquals(order.onchainBillerId, "ikeja_electric");
+  assertEquals(order.rateNgnPerAsset, 1500);
+  // ₦18,500 at ₦1,500/USDC = 12.333333... USDC -> 123,333,334 stroops (rounded UP)
+  assertEquals(order.assetAmountStroops, "123333334");
+  assertEquals(order.orderRefHex, "01".repeat(32));
+  assertEquals(order.expiresAt, "2026-11-11T10:10:00.000Z");
+});
+
+Deno.test("POST /payment-orders: replaying the same idempotency key returns the same order, 200", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const body = {
+    billerId: "ikeja-electric",
+    customerRef: "04521",
+    amountKobo: 1850000,
+    assetCode: "USDC",
+    stellarAddress: USER_A.address,
+    idempotencyKey: "same-key",
+  };
+
+  const firstRes = await handleApiRequest(apiRequest("POST", "/payment-orders", { token, body }), deps);
+  assertEquals(firstRes.status, 201);
+  const first = await firstRes.json();
+
+  const secondRes = await handleApiRequest(apiRequest("POST", "/payment-orders", { token, body }), deps);
+  assertEquals(secondRes.status, 200);
+  const second = await secondRes.json();
+
+  assertEquals(first.id, second.id);
+  assertEquals(state.orders.length, 1);
+});
+
+Deno.test("POST /payment-orders: reusing a key with different terms is a 409", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  await createOrderFor(deps, token, { idempotencyKey: "same-key" });
+
+  const res = await handleApiRequest(
+    apiRequest("POST", "/payment-orders", {
+      token,
+      body: {
+        billerId: "ikeja-electric",
+        customerRef: "04521",
+        amountKobo: 999,
+        assetCode: "USDC",
+        stellarAddress: USER_A.address,
+        idempotencyKey: "same-key",
+      },
+    }),
+    deps,
+  );
+  assertEquals(res.status, 409);
+  assertEquals((await res.json()).code, "idempotency_conflict");
+});
+
+Deno.test("POST /payment-orders: rejects bad amounts, assets, addresses and missing idempotency keys", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const base = {
+    billerId: "ikeja-electric",
+    customerRef: "04521",
+    amountKobo: 1850000,
+    assetCode: "USDC",
+    stellarAddress: USER_A.address,
+    idempotencyKey: "k",
+  };
+
+  for (const patch of [
+    { amountKobo: 0 },
+    { amountKobo: -5 },
+    { amountKobo: 1.5 },
+    { amountKobo: "1850000" },
+    { assetCode: "BTC" },
+    { stellarAddress: "not-an-address" },
+    // A well-formed address that is not the signed-in wallet.
+    { stellarAddress: USER_B.address },
+    { idempotencyKey: "" },
+  ]) {
+    const res = await handleApiRequest(
+      apiRequest("POST", "/payment-orders", { token, body: { ...base, ...patch } }),
+      deps,
+    );
+    assertEquals(res.status, 400, `expected 400 for ${JSON.stringify(patch)}, got ${res.status}`);
+  }
+});
+
+Deno.test("GET /payment-orders: only ever returns the caller's own orders", async () => {
+  const { deps, state } = fakeDeps();
+  const tokenA = await tokenFor(USER_A);
+  const tokenB = await tokenFor(USER_B);
+  await createOrderFor(deps, tokenA, { idempotencyKey: "a" });
+  await createOrderFor(deps, tokenB, { idempotencyKey: "b", stellarAddress: USER_B.address });
+  assertEquals(state.orders.length, 2);
+
+  const res = await handleApiRequest(apiRequest("GET", "/payment-orders", { token: tokenA }), deps);
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals(body.length, 1);
+  assertEquals(body[0].idempotencyKey, undefined); // not leaked
+});
+
+Deno.test("POST /:id/onchain-confirmed: verifies the event, then funds BEFORE settling, then marks paid", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "ab".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex, { amountStroops: 123_333_334n }));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+
+  assertEquals(res.status, 200);
+  const updated = await res.json();
+  assertEquals(updated.status, "paid");
+  assertEquals(updated.onchainTxHash, txHash);
+  assertEquals(updated.providerRef, "stub-provider-ref");
+  assertEquals(state.calls, [
+    `markOrderFunded(${order.id})`,
+    `markOrderPaying(${order.id})`,
+    `payViaVtpass(${order.id})`,
+    `markOrderPaid(${order.id})`,
+  ]);
+});
+
+Deno.test("POST /:id/onchain-confirmed: overpayment is accepted (the quote is a floor)", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "cd".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex, { amountStroops: 123_333_334n + 1n }));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  assertEquals((await res.json()).status, "paid");
+});
+
+Deno.test("POST /:id/onchain-confirmed: rejects a mismatched order_ref and never settles", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "ef".repeat(32);
+  state.events.set(txHash, eventFor("99".repeat(32)));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 400);
+  assertEquals((await res.json()).code, "order_ref_mismatch");
+  assertEquals(state.calls, []);
+  assertEquals(order.status, "quote");
+});
+
+Deno.test("POST /:id/onchain-confirmed: rejects underpayment, a different payer and a different biller", async () => {
+  const cases: Array<{ patch: Partial<BillPaidEvent>; code: string }> = [
+    { patch: { amountStroops: 123_333_333n }, code: "underpaid" },
+    { patch: { payer: USER_B.address }, code: "payer_mismatch" },
+    { patch: { billerId: "mtn" }, code: "biller_mismatch" },
+  ];
+
+  for (const { patch, code } of cases) {
+    const { deps, state } = fakeDeps();
+    const token = await tokenFor(USER_A);
+    const order = await createOrderFor(deps, token);
+    const txHash = "12".repeat(32);
+    state.events.set(txHash, eventFor(order.orderRefHex, patch));
+
+    const res = await handleApiRequest(
+      apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+      deps,
+    );
+    assertEquals(res.status, 400, code);
+    assertEquals((await res.json()).code, code);
+    assertEquals(state.calls, [], code);
+  }
+});
+
+Deno.test("POST /:id/onchain-confirmed: a duplicate confirmation is idempotent and never pays twice", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "34".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+
+  const first = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(first.status, 200);
+  const callsAfterFirst = [...state.calls];
+
+  // Second confirmation for the same order: the order is already past
+  // `quote`, so it returns its state without re-verifying or re-settling.
+  const second = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(second.status, 200);
+  assertEquals((await second.json()).status, "paid");
+  assertEquals(state.calls, callsAfterFirst);
+});
+
+Deno.test("POST /:id/onchain-confirmed: losing the status race returns the winner's order, never settles twice", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "5a".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+
+  // Simulate another confirmation winning between this request's read and
+  // its conditional UPDATE: the row is no longer `quote`.
+  deps.orchestration.markOrderFunded = () => {
+    state.calls.push(`markOrderFunded(${order.id})`);
+    return Promise.reject(new OrderRaceError(order.id, "funded"));
+  };
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+
+  assertEquals(res.status, 200);
+  // No markOrderPaying / payViaVtpass: the loser must not settle again.
+  assertEquals(state.calls, [`markOrderFunded(${order.id})`]);
+});
+
+Deno.test("POST /:id/onchain-confirmed: a tx already linked to another order is rejected", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const first = await createOrderFor(deps, token, { idempotencyKey: "one" });
+  const second = await createOrderFor(deps, token, { idempotencyKey: "two" });
+  const txHash = "56".repeat(32);
+  state.events.set(txHash, eventFor(first.orderRefHex));
+
+  // Fund the first order with this tx.
+  const ok = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${first.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(ok.status, 200);
+
+  // A second order cannot claim the same tx, even if the event matches its
+  // own order_ref (it doesn't here - the tx-reuse check fires first).
+  const reused = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${second.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(reused.status, 409);
+  assertEquals((await reused.json()).code, "tx_reused");
+});
+
+Deno.test("POST /:id/onchain-confirmed: another user's order is indistinguishable from a missing one", async () => {
+  const { deps, state } = fakeDeps();
+  const order = await createOrderFor(deps, await tokenFor(USER_A));
+  const txHash = "78".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, {
+      token: await tokenFor(USER_B),
+      body: { txHash },
+    }),
+    deps,
+  );
+  assertEquals(res.status, 404);
+  assertEquals(state.calls, []);
+});
+
+Deno.test("POST /:id/onchain-confirmed: a settlement failure is recorded as failed, not paid", async () => {
+  const { deps, state } = fakeDeps({ payResult: { error: "biller rejected the payment" } });
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "9a".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  const updated = await res.json();
+  assertEquals(updated.status, "failed");
+  assertEquals(updated.failureReason, "biller rejected the payment");
+  assertEquals(updated.onchainTxHash, txHash);
+});
+
+Deno.test("POST /:id/onchain-confirmed: rejects a malformed tx hash and order id", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+
+  const badHash = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash: "nope" } }),
+    deps,
+  );
+  assertEquals(badHash.status, 400);
+
+  const badId = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/not-a-uuid/onchain-confirmed`, {
+      token,
+      body: { txHash: "ab".repeat(32) },
+    }),
+    deps,
+  );
+  assertEquals(badId.status, 400);
+});
+
+Deno.test("unknown routes are a 404, not a crash", async () => {
+  const { deps } = fakeDeps();
+  const res = await handleApiRequest(apiRequest("GET", "/nope", { token: await tokenFor(USER_A) }), deps);
+  assertEquals(res.status, 404);
+});
+
+Deno.test("ApiError is a real Error subclass (so `instanceof` survives bundling)", () => {
+  const err = new ApiError(409, "x", "y");
+  assert(err instanceof Error);
+  assertEquals(err.status, 409);
+  assertEquals(err.code, "y");
+});

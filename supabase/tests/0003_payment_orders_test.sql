@@ -1,20 +1,17 @@
 -- RLS + constraint test for payment_orders, updated for the schema as it
--- exists after 0004_pivot.sql (saved_billers instead of bills, biller_id
--- instead of bill_id, and the new stellar_address/asset_code/order_ref
--- columns are NOT NULL). Run after 0001-0004 are all applied, same stub
--- auth harness as the other test files - see _stub_auth_schema.sql.
+-- exists after 0005_billers_and_quotes.sql (biller_service_id /
+-- onchain_biller_id instead of the old saved_billers uuid FK, plus the
+-- quote terms). Run after 0001-0005 are all applied, same stub auth
+-- harness as the other test files - see _stub_auth_schema.sql.
 --
 -- It asserts:
---   1. a user can read only their own payment_orders, not another user's,
---      even by id
+--   1. a user can read only their own payment_orders, not another user's
 --   2. an ordinary user cannot INSERT a payment_order directly (only
 --      service_role can)
 --   3. an ordinary user cannot UPDATE a payment_order's status directly
---      (e.g. can't self-mark an order 'paid')
 --   4. idempotency_key is enforced unique at the database level
---   5. order_ref is enforced unique and exactly 32 bytes at the database
---      level - this is the value the on-chain BillPaymentRouter.pay() call
---      must match byte-for-byte, so both constraints matter for real
+--   5. order_ref is enforced unique and exactly 32 bytes, and the
+--      generated order_ref_hex always matches it
 --   6. updated_at is bumped automatically on UPDATE
 
 begin;
@@ -23,44 +20,42 @@ insert into public.users (id, stellar_address) values
   ('33333333-3333-3333-3333-333333333333', 'GUSER0000000000000000000000000000000000000000000000000C'),
   ('44444444-4444-4444-4444-444444444444', 'GUSER0000000000000000000000000000000000000000000000000D');
 
-set role authenticated;
-set local request.jwt.claim.sub = '33333333-3333-3333-3333-333333333333';
-insert into public.saved_billers (id, user_id, name)
-values ('cccccccc-cccc-cccc-cccc-cccccccccccc', '33333333-3333-3333-3333-333333333333', 'Ikeja Electric');
-reset role;
+-- A single place that knows the (long) set of NOT NULL columns, so the
+-- fixtures below can't drift from the schema one column at a time.
+create function pg_temp.seed_order(
+  p_user uuid,
+  p_key text,
+  p_ref_hex text,
+  p_asset text,
+  p_stellar_address text,
+  p_service text default 'ikeja-electric',
+  p_onchain text default 'ikeja_electric'
+) returns void
+language sql
+as $$
+  insert into public.payment_orders (
+    user_id, biller_service_id, onchain_biller_id, biller_name, customer_ref,
+    amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref,
+    asset_amount_stroops, rate_ngn_per_asset, rate_locked_at, expires_at
+  ) values (
+    p_user, p_service, p_onchain, 'Ikeja Electric', '04521',
+    1850000, 'vtpass', p_key, p_stellar_address, p_asset, decode(p_ref_hex, 'hex'),
+    52857143, 3500.00000000, now(), now() + interval '10 minutes'
+  );
+$$;
 
-set role authenticated;
-set local request.jwt.claim.sub = '44444444-4444-4444-4444-444444444444';
-insert into public.saved_billers (id, user_id, name)
-values ('dddddddd-dddd-dddd-dddd-dddddddddddd', '44444444-4444-4444-4444-444444444444', 'MTN Airtime');
-reset role;
-
--- --- Only service_role (sep10-auth's downstream payment function) creates orders ---
+-- --- Only service_role (the API Edge Function) creates orders -----------
 -- order_ref uses repeat('aa', 32) rather than a hand-counted hex literal,
 -- specifically to avoid an off-by-one in the fixture itself (32 bytes =
 -- exactly BytesN<32> on-chain - see 0004_pivot.sql's column comment).
 set role service_role;
-insert into public.payment_orders (user_id, biller_id, amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref)
-values (
-  '33333333-3333-3333-3333-333333333333',
-  'cccccccc-cccc-cccc-cccc-cccccccccccc',
-  1850000,
-  'vtpass',
-  'order-A-001',
-  'GUSER0000000000000000000000000000000000000000000000000C',
-  'USDC',
-  decode(repeat('aa', 32), 'hex')
+select pg_temp.seed_order(
+  '33333333-3333-3333-3333-333333333333', 'order-A-001', repeat('aa', 32), 'USDC',
+  'GUSER0000000000000000000000000000000000000000000000000C'
 );
-insert into public.payment_orders (user_id, biller_id, amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref)
-values (
-  '44444444-4444-4444-4444-444444444444',
-  'dddddddd-dddd-dddd-dddd-dddddddddddd',
-  500000,
-  'vtpass',
-  'order-B-001',
-  'GUSER0000000000000000000000000000000000000000000000000D',
-  'XLM',
-  decode(repeat('bb', 32), 'hex')
+select pg_temp.seed_order(
+  '44444444-4444-4444-4444-444444444444', 'order-B-001', repeat('bb', 32), 'XLM',
+  'GUSER0000000000000000000000000000000000000000000000000D'
 );
 reset role;
 
@@ -82,10 +77,14 @@ end $$;
 do $$
 begin
   begin
-    insert into public.payment_orders (user_id, biller_id, amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref)
-    values (
-      '33333333-3333-3333-3333-333333333333', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 1, 'vtpass',
-      'forged-order', 'GUSER0000000000000000000000000000000000000000000000000C', 'USDC', decode(repeat('cc', 32), 'hex')
+    insert into public.payment_orders (
+      user_id, biller_service_id, onchain_biller_id, biller_name, customer_ref,
+      amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref,
+      asset_amount_stroops, rate_ngn_per_asset, expires_at
+    ) values (
+      '33333333-3333-3333-3333-333333333333', 'ikeja-electric', 'ikeja_electric', 'Ikeja Electric', '04521',
+      1, 'vtpass', 'forged-order', 'GUSER0000000000000000000000000000000000000000000000000C', 'USDC',
+      decode(repeat('cc', 32), 'hex'), 1, 3500, now() + interval '10 minutes'
     );
     raise exception 'ordinary users must not be able to insert payment_orders directly';
   exception
@@ -112,11 +111,9 @@ set role service_role;
 do $$
 begin
   begin
-    insert into public.payment_orders (user_id, biller_id, amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref)
-    values (
-      '33333333-3333-3333-3333-333333333333', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 999, 'vtpass',
-      'order-A-001', -- same key as the first insert above
-      'GUSER0000000000000000000000000000000000000000000000000C', 'USDC', decode(repeat('dd', 32), 'hex')
+    perform pg_temp.seed_order(
+      '33333333-3333-3333-3333-333333333333', 'order-A-001', repeat('dd', 32), 'USDC',
+      'GUSER0000000000000000000000000000000000000000000000000C'
     );
     raise exception 'a duplicate idempotency_key must be rejected by a UNIQUE constraint, not silently inserted';
   exception
@@ -129,12 +126,9 @@ end $$;
 do $$
 begin
   begin
-    insert into public.payment_orders (user_id, biller_id, amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref)
-    values (
-      '33333333-3333-3333-3333-333333333333', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 999, 'vtpass',
-      'order-A-002',
-      'GUSER0000000000000000000000000000000000000000000000000C', 'USDC',
-      decode(repeat('aa', 32), 'hex') -- same order_ref as order-A-001
+    perform pg_temp.seed_order(
+      '33333333-3333-3333-3333-333333333333', 'order-A-002', repeat('aa', 32), 'USDC',
+      'GUSER0000000000000000000000000000000000000000000000000C'
     );
     raise exception 'a duplicate order_ref must be rejected by a UNIQUE constraint - two orders could otherwise claim the same on-chain payment';
   exception
@@ -147,18 +141,26 @@ end $$;
 do $$
 begin
   begin
-    insert into public.payment_orders (user_id, biller_id, amount_kobo, provider, idempotency_key, stellar_address, asset_code, order_ref)
-    values (
-      '33333333-3333-3333-3333-333333333333', 'cccccccc-cccc-cccc-cccc-cccccccccccc', 999, 'vtpass',
-      'order-A-003',
-      'GUSER0000000000000000000000000000000000000000000000000C', 'USDC',
-      decode(repeat('ee', 16), 'hex') -- 16 bytes, not 32 - must match BytesN<32> on-chain
+    perform pg_temp.seed_order(
+      '33333333-3333-3333-3333-333333333333', 'order-A-003', repeat('ee', 16), 'USDC',
+      'GUSER0000000000000000000000000000000000000000000000000C'
     );
     raise exception 'order_ref must be rejected when it is not exactly 32 bytes';
   exception
     when check_violation then
       null; -- expected
   end;
+end $$;
+
+-- --- 5c. generated order_ref_hex always matches order_ref ------------------
+do $$
+declare
+  hex text;
+begin
+  select order_ref_hex into hex from public.payment_orders where idempotency_key = 'order-A-001';
+  if hex <> repeat('aa', 32) then
+    raise exception 'order_ref_hex should be the hex encoding of order_ref, got %', hex;
+  end if;
 end $$;
 
 -- --- 6. updated_at is bumped automatically on UPDATE ---------------------
@@ -179,4 +181,4 @@ reset role;
 
 rollback; -- leave no trace; this file only asserts, it doesn't seed data
 
-\echo '0003/0004 PAYMENT_ORDERS ASSERTIONS PASSED'
+\echo '0003/0004/0005 PAYMENT_ORDERS ASSERTIONS PASSED'

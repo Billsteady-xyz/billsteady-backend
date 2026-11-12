@@ -7,7 +7,18 @@ function makeEvent(orderRef: Uint8Array): BillPaidEvent {
 }
 
 function quoteOrder(overrides: Partial<PaymentOrderRow> = {}): PaymentOrderRow {
-  return { id: "order-1", status: "quote", userId: "user-1", billerId: "ikeja-electric", amountKobo: 1850000, ...overrides };
+  return {
+    id: "order-1",
+    status: "quote",
+    userId: "user-1",
+    billerId: "ikeja-electric",
+    billerName: "Ikeja Electric",
+    customerRef: "04521",
+    amountKobo: 1850000,
+    assetCode: "USDC",
+    assetAmountStroops: 12_333_334n,
+    ...overrides,
+  };
 }
 
 Deno.test("handleConfirmedOnchainPayment: marks funded BEFORE calling VTpass, in that order, every time", async () => {

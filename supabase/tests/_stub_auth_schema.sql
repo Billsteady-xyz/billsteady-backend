@@ -18,9 +18,11 @@
 --   psql billsteady_test -f supabase/migrations/0002_reminders.sql
 --   psql billsteady_test -f supabase/migrations/0003_payment_orders.sql
 --   psql billsteady_test -f supabase/migrations/0004_pivot.sql
+--   psql billsteady_test -f supabase/migrations/0005_billers_and_quotes.sql
 --   psql billsteady_test -f supabase/tests/0001_core_rls_test.sql
 --   psql billsteady_test -f supabase/tests/0003_payment_orders_test.sql
 --   psql billsteady_test -f supabase/tests/0004_pivot_test.sql
+--   psql billsteady_test -f supabase/tests/0005_billers_and_quotes_test.sql
 
 create schema if not exists auth;
 

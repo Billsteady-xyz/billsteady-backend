@@ -5,66 +5,66 @@ function validOrderRef(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32));
 }
 
-Deno.test("parseBillPaidEvent: parses a well-formed bill_paid event (payer/biller_id in topics, matching the real deployed contract)", () => {
-  const orderRef = validOrderRef();
-  const event: RpcEventLike = {
+/** The shape a real #[contractevent] emits: topics are [name, payer, biller_id],
+ * data is a map keyed by field name. See the header comment. */
+function validEvent(overrides: Partial<Record<string, unknown>> = {}): RpcEventLike {
+  return {
     type: "contract",
-    topic: ["bill_paid", "GABCDEXAMPLE", "ikeja-electric"],
-    value: [orderRef, 1850000000n],
-  };
+    topic: ["bill_paid", "GABCDEXAMPLE", "ikeja_electric"],
+    value: { order_ref: validOrderRef(), amount: 1850000000n },
+    ...overrides,
+  } as RpcEventLike;
+}
 
-  const parsed = parseBillPaidEvent(event);
+Deno.test("parseBillPaidEvent: parses the real map-shaped data (order_ref/amount by field name)", () => {
+  const orderRef = validOrderRef();
+  const parsed = parseBillPaidEvent(validEvent({ value: { order_ref: orderRef, amount: 1850000000n } }));
+
   assertEquals(parsed?.payer, "GABCDEXAMPLE");
-  assertEquals(parsed?.billerId, "ikeja-electric");
+  assertEquals(parsed?.billerId, "ikeja_electric");
   assertEquals(parsed?.orderRef, orderRef);
   assertEquals(parsed?.amountStroops, 1850000000n);
 });
 
-Deno.test("parseBillPaidEvent: rejects a non-contract event", () => {
-  const event: RpcEventLike = {
-    type: "system",
-    topic: ["bill_paid", "G...", "x"],
-    value: [validOrderRef(), 1n],
-  };
+Deno.test("parseBillPaidEvent: matches the exact map shape in the contract's generated test snapshot", () => {
+  // From router/test_snapshots/test/bill_paid_event_emitted_with_correct_shape_on_success.1.json:
+  // topics ["bill_paid", Address, Symbol("DISCO_IKEJA")], data {amount: i128, order_ref: bytes32}.
+  const orderRef = new Uint8Array(32).fill(0x2a);
+  const parsed = parseBillPaidEvent({
+    type: "contract",
+    topic: ["bill_paid", "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARQG5", "DISCO_IKEJA"],
+    value: { amount: 300n, order_ref: orderRef },
+  });
+  assertEquals(parsed?.billerId, "DISCO_IKEJA");
+  assertEquals(parsed?.amountStroops, 300n);
+  assertEquals(orderRefToHex(parsed!.orderRef), "2a".repeat(32));
+});
+
+Deno.test("parseBillPaidEvent: rejects the old array-shaped data (guards against regressing to it)", () => {
+  const event = validEvent({ value: [validOrderRef(), 1850000000n] });
   assertEquals(parseBillPaidEvent(event), null);
+});
+
+Deno.test("parseBillPaidEvent: rejects a non-contract event", () => {
+  assertEquals(parseBillPaidEvent(validEvent({ type: "system" })), null);
 });
 
 Deno.test("parseBillPaidEvent: rejects an event with the wrong name topic", () => {
-  const event: RpcEventLike = {
-    type: "contract",
-    topic: ["something_else", "G...", "x"],
-    value: [validOrderRef(), 1n],
-  };
-  assertEquals(parseBillPaidEvent(event), null);
+  assertEquals(parseBillPaidEvent(validEvent({ topic: ["something_else", "G...", "x"] })), null);
 });
 
-Deno.test("parseBillPaidEvent: rejects a topic array of the wrong length (the original bug this guards against)", () => {
-  // The contract's real event has 3 topics (name, payer, biller_id), not 1.
-  // A parser expecting only ["bill_paid"] would reject every real event.
-  const event: RpcEventLike = {
-    type: "contract",
-    topic: ["bill_paid"],
-    value: [validOrderRef(), 1n],
-  };
-  assertEquals(parseBillPaidEvent(event), null);
+Deno.test("parseBillPaidEvent: rejects a topic array of the wrong length", () => {
+  assertEquals(parseBillPaidEvent(validEvent({ topic: ["bill_paid"] })), null);
 });
 
 Deno.test("parseBillPaidEvent: rejects a malformed order_ref (not 32 bytes)", () => {
-  const event: RpcEventLike = {
-    type: "contract",
-    topic: ["bill_paid", "G...", "x"],
-    value: [new Uint8Array(16), 1n],
-  };
-  assertEquals(parseBillPaidEvent(event), null);
+  assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: new Uint8Array(16), amount: 1n } })), null);
 });
 
-Deno.test("parseBillPaidEvent: rejects a zero/negative amount", () => {
-  const event: RpcEventLike = {
-    type: "contract",
-    topic: ["bill_paid", "G...", "x"],
-    value: [validOrderRef(), 0n],
-  };
-  assertEquals(parseBillPaidEvent(event), null);
+Deno.test("parseBillPaidEvent: rejects missing or zero/negative amount", () => {
+  assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef() } })), null);
+  assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef(), amount: 0n } })), null);
+  assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef(), amount: -1n } })), null);
 });
 
 Deno.test("orderRefToHex / orderRefFromHex round-trip", () => {
