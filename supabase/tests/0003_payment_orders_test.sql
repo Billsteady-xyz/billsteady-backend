@@ -122,6 +122,26 @@ begin
   end;
 end $$;
 
+-- --- 4b. idempotency_key is scoped per user, not global -------------------
+-- 0006 replaces the global UNIQUE with (user_id, idempotency_key): two
+-- unrelated users must be able to use the same client-generated key.
+do $$
+begin
+  perform pg_temp.seed_order(
+    '44444444-4444-4444-4444-444444444444', 'order-A-001', repeat('ee', 32), 'USDC',
+    'GUSER0000000000000000000000000000000000000000000000000D'
+  );
+exception
+  when unique_violation then
+    raise exception 'the same idempotency_key must be allowed for a different user';
+end $$;
+
+-- Clean up that probe row so later single-row assertions on 'order-A-001'
+-- (which belongs to the other user) stay unambiguous.
+delete from public.payment_orders
+where user_id = '44444444-4444-4444-4444-444444444444'
+  and idempotency_key = 'order-A-001';
+
 -- --- 5a. order_ref is enforced unique -------------------------------------
 do $$
 begin

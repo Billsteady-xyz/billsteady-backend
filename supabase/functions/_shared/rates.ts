@@ -12,13 +12,16 @@
 
 const ENDPOINT = "https://api.coingecko.com/api/v3/simple/price?ids=stellar,usd-coin&vs_currencies=ngn";
 
+/** Bounded so a hung CoinGecko cannot hold an Edge Function invocation. */
+const FETCH_TIMEOUT_MS = 15_000;
+
 export interface NgnRates {
   xlmToNgn: number;
   usdcToNgn: number;
 }
 
 export async function fetchNgnRates(fetchImpl: typeof fetch = fetch): Promise<NgnRates> {
-  const res = await fetchImpl(ENDPOINT);
+  const res = await fetchImpl(ENDPOINT, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`rate lookup failed: ${res.status}`);
 
   const data = await res.json().catch(() => null);

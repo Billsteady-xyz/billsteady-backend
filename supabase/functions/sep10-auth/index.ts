@@ -22,14 +22,29 @@ export interface Deps {
   findOrCreateUserByStellarAddress: (stellarAddress: string) => Promise<{ id: string }>;
 }
 
+const CORS_HEADERS: HeadersInit = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Max-Age": "86400",
+};
+
 function json(body: unknown, status: number): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", "Access-Control-Allow-Origin": "*" },
+    headers: { "content-type": "application/json", ...CORS_HEADERS },
   });
 }
 
 export async function handleRequest(req: Request, deps: Deps): Promise<Response> {
+  // A cross-origin POST with Content-Type: application/json is preflighted.
+  // Without this branch the browser sees a 405 with no allow headers and
+  // silently blocks sign-in entirely, even though the wallet connect
+  // succeeded. api-handler.ts already does this; keep the two in step.
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+
   const url = new URL(req.url);
 
   if (req.method === "GET") {
@@ -90,6 +105,19 @@ function requireEnv(name: string): string {
   return value;
 }
 
+/** Parse a positive-integer env var, failing fast on a value that would
+ * silently produce a broken config (e.g. SESSION_JWT_TTL_SECONDS="1h"
+ * yielding NaN and every issued token failing verification). */
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = Deno.env.get(name);
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return parsed;
+}
+
 // Live composition. The DB write is a single upsert on
 // users.stellar_address (see _shared/user-store.ts); it is still
 // unverified against a real Supabase/PostgREST deployment because none has
@@ -108,7 +136,7 @@ if (import.meta.main) {
     networkPassphrase: Deno.env.get("SEP10_NETWORK_PASSPHRASE") ?? "Test SDF Network ; September 2015",
     jwtSecret: requireEnv("SESSION_JWT_SECRET"),
     jwtIssuer: Deno.env.get("SESSION_JWT_ISSUER") ?? "billsteady",
-    jwtTtlSeconds: Number(Deno.env.get("SESSION_JWT_TTL_SECONDS") ?? "3600"),
+    jwtTtlSeconds: positiveIntEnv("SESSION_JWT_TTL_SECONDS", 3600),
     findOrCreateUserByStellarAddress: (address) => users.findOrCreateUserByStellarAddress(address),
   };
 

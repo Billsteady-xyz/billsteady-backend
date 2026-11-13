@@ -84,6 +84,7 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (txHash: s
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
+        signal: AbortSignal.timeout(15_000),
       });
     } catch (err) {
       throw new OnchainVerificationError(

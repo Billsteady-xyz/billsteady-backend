@@ -145,10 +145,11 @@ export interface ApiStoreOptions {
 }
 
 export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): ApiStore {
-  async function findOrderByIdempotencyKey(key: string): Promise<PaymentOrder | null> {
+  async function findOrderByIdempotencyKey(key: string, userId: string): Promise<PaymentOrder | null> {
     const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
       select: ORDER_COLUMNS,
       idempotency_key: `eq.${key}`,
+      user_id: `eq.${userId}`,
       limit: 1,
     });
     return rows.length > 0 ? toPaymentOrder(rows[0]) : null;
@@ -270,7 +271,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         // insert race. PostgREST mapped that to 409/23505; replay the
         // winner's order if the terms are the same, otherwise it is a
         // genuine key reuse.
-        const existing = await findOrderByIdempotencyKey(input.idempotencyKey);
+        const existing = await findOrderByIdempotencyKey(input.idempotencyKey, input.userId);
         if (!existing) {
           // Not the idempotency key that collided - the only other UNIQUE
           // on this insert is order_ref, which is generated randomly. Treat
@@ -322,7 +323,6 @@ function assertSameTerms(existing: PaymentOrder, input: CreateOrderInput): void 
     existing.amountKobo === input.amountKobo &&
     existing.assetCode === input.assetCode &&
     existing.stellarAddress === input.stellarAddress;
-
   if (!same) {
     throw new ApiError(409, "idempotency key reused with different terms", "idempotency_conflict");
   }

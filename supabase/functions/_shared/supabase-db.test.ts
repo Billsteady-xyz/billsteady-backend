@@ -146,7 +146,7 @@ Deno.test("createOrder: sends bytea hex, stroops as text, and provider=vtpass", 
 
 Deno.test("createOrder: a unique violation replays the original order when the terms match", async () => {
   let inserted = false;
-  const { client } = fakeClient({
+  const { client, calls } = fakeClient({
     insert: () => {
       inserted = true;
       throw new PostgrestError(409, { code: "23505" }, "duplicate key");
@@ -159,6 +159,9 @@ Deno.test("createOrder: a unique violation replays the original order when the t
   assert(inserted);
   assertEquals(result.created, false);
   assertEquals(result.order.id, orderRow().id);
+  // The replay must be scoped to the requesting user, not just the key.
+  assertEquals(calls[1].params.idempotency_key, "eq.key-1");
+  assertEquals(calls[1].params.user_id, `eq.${USER_ID}`);
 });
 
 Deno.test("createOrder: reusing an idempotency key with different terms is a 409", async () => {

@@ -73,8 +73,10 @@ after that pivot; the prior naira-planner version is still in git history
   every time), another confirms a duplicate/redelivered on-chain event
   (order already `funded`) never triggers a second VTpass payment.
 - **`supabase/functions/sep10-auth/`** — the login HTTP handler (GET issues
-  a challenge, POST verifies it and issues a session). 6 tests covering the
-  full round trip plus the unsigned-challenge rejection path.
+  a challenge, POST verifies it and issues a session). 8 tests covering the
+  full round trip, the unsigned-challenge rejection path, and the CORS
+  preflight/error headers a real browser needs before it will send the
+  signed-challenge POST cross-origin.
 - **`payment-order-state-machine.ts`** — unchanged from the pre-pivot
   version (`quote → funded → paying → paid|failed`, `failed → refunded`);
   only what each state *means* changed (`funded` now specifically means
@@ -87,6 +89,10 @@ after that pivot; the prior naira-planner version is still in git history
   quote (`asset_amount_stroops`, `rate_ngn_per_asset`,
   `rate_locked_at`, `expires_at`) plus a generated `order_ref_hex` for
   simple PostgREST lookups.
+- **`supabase/migrations/0006_user_scoped_idempotency.sql`** — makes
+  `(user_id, idempotency_key)` the uniqueness boundary instead of the key
+  alone, so one user's client-generated key cannot collide with another's
+  and the replay lookup can be scoped to the caller.
 - **`supabase/functions/_shared/api-handler.ts`** — the HTTP API, as one
   Edge Function with a small router (`GET /billers`, `POST /bills/verify`,
   `POST /payment-orders`, `GET /payment-orders`,
@@ -120,6 +126,9 @@ after that pivot; the prior naira-planner version is still in git history
 ### HTTP surface (the `api` function)
 
 All routes require `Authorization: Bearer <session JWT>` except `OPTIONS`.
+Both `api` and `sep10-auth` answer `OPTIONS` with the CORS preflight headers
+a cross-origin browser needs; without that, the signed-challenge POST is
+blocked before it is ever sent.
 
 | Method | Path | Body | Notes |
 | --- | --- | --- | --- |
@@ -134,7 +143,7 @@ All routes require `Authorization: Bearer <session JWT>` except `OPTIONS`.
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All five migrations and all four RLS/schema test files
+work here. All six migrations and all four RLS/schema test files
 (`0001_core_rls_test.sql`, `0003_payment_orders_test.sql`,
 `0004_pivot_test.sql`, `0005_billers_and_quotes_test.sql`) were run
 together, in sequence, for real, against a throwaway native PostgreSQL 15
@@ -163,11 +172,13 @@ local Postgres (those extensions aren't installable without Docker) — moot
 now, since `0004_pivot.sql` drops the `reminders` table those statements
 were scheduling against anyway.
 
-The Deno suite is now 102 tests (`deno test --allow-net --allow-env
+The Deno suite is now 106 tests (`deno test --allow-net --allow-env
 supabase/functions/`) and covers the HTTP routes, the store's conditional
 transitions and idempotent replay, RPC decoding against
-soroban-sdk-encoded events, and the SEP-10 user upsert — all with
-in-memory fakes, no network.
+soroban-sdk-encoded events, SEP-10 (including CORS preflight), and the
+user upsert — all with in-memory fakes, no network. Every outbound fetch
+(VTpass, CoinGecko, Stellar RPC, PostgREST) has a bounded timeout, and
+VTpass responses are only accepted on the documented `000` business code.
 
 **Not verified, stated plainly:**
 - Nothing against a real `supabase start` or hosted project. The PostgREST

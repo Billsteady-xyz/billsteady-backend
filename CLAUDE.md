@@ -51,12 +51,17 @@ This repo is one of four:
 - Plan first, write a failing test, implement, run checks, show output, commit.
 
 ## Current phase
-`0005_billers_and_quotes.sql`, the `api` Edge Function (HTTP routes +
-PostgREST store + Stellar RPC verifier), SEP-10 login wiring, VTpass bill
-verification and the contract event indexer/orchestration are written and
-tested (102 Deno tests). Schema + RLS verified against a throwaway native
-Postgres cluster (no Docker on this machine): all five migrations and four
-RLS/schema test files run together.
+`0005_billers_and_quotes.sql` + `0006_user_scoped_idempotency.sql`, the
+`api` Edge Function (HTTP routes + PostgREST store + Stellar RPC verifier),
+SEP-10 login wiring, VTpass bill verification and the contract event
+indexer/orchestration are written and tested (106 Deno tests). Schema + RLS
+verified against a throwaway native Postgres cluster (no Docker on this
+machine): all six migrations and four RLS/schema test files run together.
+
+Both HTTP functions answer CORS preflight (without it a deployed browser
+never sends the signed SEP-10 POST), every outbound fetch has a timeout,
+VTpass verification only accepts the `000` business code, and the session
+TTL fails fast at boot instead of issuing tokens with a null `exp`.
 
 Settlement is deliberately incomplete: with `BILLSTEADY_DEMO_MODE=true`,
 verify/pay are stubs; otherwise verification is real but payment settlement

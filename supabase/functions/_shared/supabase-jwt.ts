@@ -67,6 +67,13 @@ export async function issueSessionJwt(opts: {
   secret: string;
   ttlSeconds: number;
 }): Promise<string> {
+  // A non-finite TTL would serialize exp as null (JSON has no NaN), so
+  // every token issued from a misconfigured deploy would fail verification
+  // and every user would be unable to stay signed in. Fail loudly here
+  // rather than issue an unusable token.
+  if (!Number.isFinite(opts.ttlSeconds)) {
+    throw new Error("ttlSeconds must be a finite number");
+  }
   const now = Math.floor(Date.now() / 1000);
   const claims: SupabaseSessionClaims = {
     sub: opts.userId,
@@ -117,7 +124,9 @@ export async function verifySessionJwt(token: string, secret: string): Promise<V
   }
 
   const now = Math.floor(Date.now() / 1000);
-  if (typeof claims.exp !== "number" || claims.exp < now) {
+  // Number.isFinite, not just typeof: a non-finite exp must never be
+  // treated as "not yet expired".
+  if (!Number.isFinite(claims.exp) || claims.exp < now) {
     return { ok: false, reason: "expired" };
   }
 

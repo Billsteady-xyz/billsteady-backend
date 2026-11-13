@@ -52,6 +52,23 @@ Deno.test("verifyMerchant: throws VtpassError on a non-2xx response", async () =
   await assertRejects(() => client.verifyMerchant({ serviceID: "x", billersCode: "y" }), VtpassError);
 });
 
+Deno.test("verifyMerchant: a non-000 business code is rejected even when content looks valid", async () => {
+  const client = createVtpassClient({
+    baseUrl: "https://vtpass.invalid",
+    apiKey: "key",
+    secretKey: "secret",
+    fetchImpl: fakeFetch({
+      status: 200,
+      body: { code: "016", content: { Customer_Name: "Jane Doe", Current_Bill_Amount: "18500" } },
+    }),
+  });
+
+  await assertRejects(
+    () => client.verifyMerchant({ serviceID: "ikeja-electric", billersCode: "04521" }),
+    VtpassError,
+  );
+});
+
 Deno.test("verifyMerchant: throws VtpassError when content is missing Customer_Name", async () => {
   const client = createVtpassClient({
     baseUrl: "https://vtpass.invalid",

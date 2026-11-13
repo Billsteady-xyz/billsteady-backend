@@ -31,6 +31,9 @@ export class VtpassError extends Error {
   }
 }
 
+/** Bounded so a hung VTpass cannot hold an Edge Function invocation. */
+const FETCH_TIMEOUT_MS = 15_000;
+
 export function createVtpassClient(opts: {
   baseUrl: string;
   apiKey: string;
@@ -49,12 +52,23 @@ export function createVtpassClient(opts: {
           "secret-key": opts.secretKey,
         },
         body: JSON.stringify({ billersCode, serviceID }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
 
       const body = await res.json().catch(() => null);
 
       if (!res.ok || !body || typeof body !== "object") {
         throw new VtpassError(`VTpass verify failed with status ${res.status}`, body);
+      }
+
+      // VTpass returns HTTP 200 with a business code; `000` is success. Any
+      // other code must not be treated as a verified bill just because a
+      // content object came with it. The exact code set is still
+      // unconfirmed against a sandbox (issue #4), so only reject what is
+      // unambiguously not the documented success code.
+      const code = (body as Record<string, unknown>).code;
+      if (typeof code === "string" && code !== "000") {
+        throw new VtpassError(`VTpass verify failed with code ${code}`, body);
       }
 
       const content = (body as Record<string, unknown>).content;

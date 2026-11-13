@@ -96,6 +96,7 @@ export function createPostgrestClient(config: PostgrestConfig): PostgrestClient 
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
     });
 
     const text = await res.text();

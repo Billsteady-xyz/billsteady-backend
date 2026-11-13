@@ -75,6 +75,22 @@ Deno.test("verifySessionJwt: rejects an expired token", async () => {
   if (!result.ok) assertEquals(result.reason, "expired");
 });
 
+Deno.test("issueSessionJwt: rejects a non-finite ttl instead of issuing an unusable token", async () => {
+  let threw = false;
+  try {
+    await issueSessionJwt({
+      userId: USER_ID,
+      stellarAddress: ADDRESS,
+      issuer: "billsteady-backend",
+      secret: SECRET,
+      ttlSeconds: Number.NaN,
+    });
+  } catch {
+    threw = true;
+  }
+  assert(threw, "a NaN ttl must fail loudly, not serialize exp as null");
+});
+
 Deno.test("verifySessionJwt: rejects a malformed token", async () => {
   const result = await verifySessionJwt("not-a-jwt", SECRET);
   assertEquals(result.ok, false);

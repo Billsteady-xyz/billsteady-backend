@@ -99,6 +99,23 @@ Deno.test("POST with a missing transaction field returns 400", async () => {
   assertEquals(res.status, 400);
 });
 
+Deno.test("OPTIONS returns a CORS preflight response, not 405", async () => {
+  // A browser sends this before the signed-challenge POST because
+  // Content-Type: application/json is not CORS-safelisted. A 405 here
+  // blocks sign-in entirely on a real deployed function.
+  const res = await handleRequest(new Request("https://x/sep10-auth", { method: "OPTIONS" }), baseDeps());
+  assertEquals(res.status, 204);
+  assertEquals(res.headers.get("access-control-allow-origin"), "*");
+  assert((res.headers.get("access-control-allow-methods") ?? "").includes("POST"));
+  assert((res.headers.get("access-control-allow-headers") ?? "").includes("content-type"));
+});
+
+Deno.test("error responses also carry CORS headers, so the browser can read them", async () => {
+  const res = await handleRequest(new Request("https://x/sep10-auth"), baseDeps());
+  assertEquals(res.status, 400);
+  assertEquals(res.headers.get("access-control-allow-origin"), "*");
+});
+
 Deno.test("unsupported method returns 405", async () => {
   const res = await handleRequest(new Request("https://x/sep10-auth", { method: "DELETE" }), baseDeps());
   assertEquals(res.status, 405);
