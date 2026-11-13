@@ -142,6 +142,28 @@ delete from public.payment_orders
 where user_id = '44444444-4444-4444-4444-444444444444'
   and idempotency_key = 'order-A-001';
 
+-- --- 4c. one transaction hash can fund at most one order -------------------
+-- A tx can carry several operations but has one hash; the API binds a tx to
+-- the order whose order_ref its BillPaid event carries. This unique index
+-- makes it impossible to attach the same evidence to two orders.
+set role service_role;
+update public.payment_orders
+set onchain_tx_hash = 'tx-shared-evidence'
+where idempotency_key = 'order-A-001';
+do $$
+begin
+  begin
+    update public.payment_orders
+    set onchain_tx_hash = 'tx-shared-evidence'
+    where idempotency_key = 'order-B-001';
+    raise exception 'the same onchain_tx_hash must not be attached to two orders';
+  exception
+    when unique_violation then
+      null; -- expected
+  end;
+end $$;
+update public.payment_orders set onchain_tx_hash = null where idempotency_key = 'order-A-001';
+
 -- --- 5a. order_ref is enforced unique -------------------------------------
 do $$
 begin

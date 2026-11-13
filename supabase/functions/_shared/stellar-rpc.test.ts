@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { Keypair, nativeToScVal, xdr } from "npm:@stellar/stellar-sdk@13";
 import { OnchainVerificationError, createOnchainVerifier } from "./stellar-rpc.ts";
+import { orderRefToHex } from "./payment-event-indexer.ts";
 
 const ROUTER = "CA5VHLWTG7UXT6MKYWRMAVXSQ3J4SQFBG2RQVBYUKBAPHUTO7XEPQMOA";
 const RPC_URL = "https://rpc.example.test";
@@ -134,6 +135,51 @@ Deno.test("normalizes an uppercase tx hash", async () => {
   });
   await verify(TX_HASH.toUpperCase());
   assertEquals(calls[0].params.hash, TX_HASH);
+});
+
+Deno.test("selects the BillPaid event matching the supplied order ref in a multi-payment tx", async () => {
+  // One Stellar transaction can hold many operations; every operation shares
+  // the tx hash. A batched pay(A) + pay(B) therefore yields two events with
+  // the same hash. The verifier must return the one for the order being
+  // confirmed, not simply the first event in the ledger.
+  const refA = new Uint8Array(32).fill(0x01);
+  const refB = new Uint8Array(32).fill(0x02);
+  const { verify } = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getEvents: () => ({
+      events: [
+        billPaidEvent({ orderRef: refA, amount: 100n }),
+        billPaidEvent({ orderRef: refB, amount: 200n }),
+      ],
+    }),
+  });
+
+  const event = await verify(TX_HASH, orderRefToHex(refB));
+  assertEquals(event.amountStroops, 200n);
+  assertEquals(Array.from(event.orderRef), Array.from(refB));
+});
+
+Deno.test("a tx that paid a different order ref is rejected for this order", async () => {
+  const refA = new Uint8Array(32).fill(0x01);
+  const refB = new Uint8Array(32).fill(0x02);
+  const { verify } = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getEvents: () => ({ events: [billPaidEvent({ orderRef: refA })] }),
+  });
+
+  const err = await assertRejects(() => verify(TX_HASH, orderRefToHex(refB)), OnchainVerificationError);
+  assertEquals((err as OnchainVerificationError).code, "order_ref_not_found");
+});
+
+Deno.test("two payments for the same order ref in one tx are rejected as ambiguous", async () => {
+  const refA = new Uint8Array(32).fill(0x01);
+  const { verify } = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getEvents: () => ({ events: [billPaidEvent({ orderRef: refA }), billPaidEvent({ orderRef: refA })] }),
+  });
+
+  const err = await assertRejects(() => verify(TX_HASH, orderRefToHex(refA)), OnchainVerificationError);
+  assertEquals((err as OnchainVerificationError).code, "ambiguous_event");
 });
 
 Deno.test("a missing transaction is rejected as tx_not_found", async () => {

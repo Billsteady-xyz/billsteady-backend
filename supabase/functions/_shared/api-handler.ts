@@ -105,7 +105,7 @@ export interface ApiDeps extends ApiStore {
   generateOrderRef: () => Uint8Array;
   verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification>;
   getRates(): Promise<NgnRates>;
-  verifyOnchainPayment(txHash: string): Promise<BillPaidEvent>;
+  verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<BillPaidEvent>;
 }
 
 export class ApiError extends Error {
@@ -349,7 +349,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
         throw new ApiError(409, "this transaction is already linked to another order", "tx_reused");
       }
 
-      const event = await deps.verifyOnchainPayment(txHash);
+      const event = await deps.verifyOnchainPayment(txHash, order.orderRefHex);
 
       // The order_ref is the unguessable 32-byte link between this row and
       // the on-chain call. Everything else below narrows the event to this

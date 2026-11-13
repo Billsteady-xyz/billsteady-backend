@@ -122,9 +122,9 @@ export function buildDeps(): ApiDeps {
     generateOrderRef: () => crypto.getRandomValues(new Uint8Array(32)),
     verifyBillerCustomer,
     getRates: () => fetchNgnRates(),
-    async verifyOnchainPayment(txHash: string) {
+    async verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string) {
       try {
-        return await verifyOnchain(txHash);
+        return await verifyOnchain(txHash, expectedOrderRefHex);
       } catch (err) {
         if (err instanceof OnchainVerificationError) {
           throw new ApiError(400, err.message, "onchain_verification_failed");

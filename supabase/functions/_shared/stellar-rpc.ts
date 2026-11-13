@@ -21,13 +21,15 @@
 // Nothing here decides whether a payment covers an order; that comparison
 // stays in api-handler.ts, next to the other order checks.
 import { scValToNative, xdr } from "npm:@stellar/stellar-sdk@13";
-import { type BillPaidEvent, parseBillPaidEvent } from "./payment-event-indexer.ts";
+import { type BillPaidEvent, orderRefToHex, parseBillPaidEvent } from "./payment-event-indexer.ts";
 
 export type OnchainVerificationCode =
   | "rpc_error"
   | "tx_not_found"
   | "tx_failed"
-  | "event_not_found";
+  | "event_not_found"
+  | "order_ref_not_found"
+  | "ambiguous_event";
 
 export class OnchainVerificationError extends Error {
   constructor(message: string, public readonly code: OnchainVerificationCode) {
@@ -73,7 +75,10 @@ function decodeScVal(encoded: unknown): unknown {
   }
 }
 
-export function createOnchainVerifier(config: OnchainVerifierConfig): (txHash: string) => Promise<BillPaidEvent> {
+export function createOnchainVerifier(config: OnchainVerifierConfig): (
+  txHash: string,
+  expectedOrderRefHex?: string,
+) => Promise<BillPaidEvent> {
   const doFetch = config.fetchImpl ?? fetch;
   let nextId = 1;
 
@@ -109,7 +114,10 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (txHash: s
     return body.result as T;
   }
 
-  return async function verifyOnchainPayment(txHash: string): Promise<BillPaidEvent> {
+  return async function verifyOnchainPayment(
+    txHash: string,
+    expectedOrderRefHex?: string,
+  ): Promise<BillPaidEvent> {
     const normalized = txHash.toLowerCase();
 
     const tx = await rpc<GetTransactionResult>("getTransaction", { hash: normalized });
@@ -123,10 +131,13 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (txHash: s
       throw new OnchainVerificationError("transaction result did not include a ledger", "rpc_error");
     }
 
-    // The event is emitted in the transaction's own ledger. Start there and
-    // let RPC run to the latest ledger (endLedger is omitted deliberately:
-    // the tx's ledger may *be* the latest, so ledger + 1 is not always a
-    // valid bound), then match the tx hash locally.
+    // A transaction can contain many operations, all sharing one tx hash, so
+    // more than one BillPaid event can belong to the same hash. The caller
+    // supplies the order ref it is confirming; only that event is evidence
+    // for this order. Returning the first event blindly meant a batched
+    // transaction could confirm order A and leave order B permanently
+    // unconfirmable even though B's payment had landed.
+    let match: BillPaidEvent | null = null;
     let cursor: string | undefined;
     for (let page = 0; page < 10; page++) {
       const params: Record<string, unknown> = cursor
@@ -152,7 +163,18 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (txHash: s
           topic: (event.topic ?? []).map(decodeScVal),
           value: decodeScVal(event.value),
         });
-        if (parsed) return parsed;
+        if (!parsed) continue;
+        if (expectedOrderRefHex && orderRefToHex(parsed.orderRef) !== expectedOrderRefHex) continue;
+        if (match) {
+          // Two payments for the same order ref in one transaction. Neither
+          // can be safely treated as "the" payment; the order must be
+          // reconciled by a human rather than settled against one of them.
+          throw new OnchainVerificationError(
+            "this transaction contains more than one matching BillPaid event",
+            "ambiguous_event",
+          );
+        }
+        match = parsed;
       }
 
       // A short page means there is nothing after it.
@@ -160,9 +182,13 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (txHash: s
       cursor = result.cursor;
     }
 
+    if (match) return match;
+
     throw new OnchainVerificationError(
-      "no BillPaid event from the BillPaymentRouter was found for this transaction",
-      "event_not_found",
+      expectedOrderRefHex
+        ? "no BillPaid event for this order reference was found in that transaction"
+        : "no BillPaid event from the BillPaymentRouter was found for this transaction",
+      expectedOrderRefHex ? "order_ref_not_found" : "event_not_found",
     );
   };
 }

@@ -51,12 +51,13 @@ This repo is one of four:
 - Plan first, write a failing test, implement, run checks, show output, commit.
 
 ## Current phase
-`0005_billers_and_quotes.sql` + `0006_user_scoped_idempotency.sql`, the
+`0005_billers_and_quotes.sql` + `0006_user_scoped_idempotency.sql` +
+`0007_onchain_tx_hash_unique.sql`, the
 `api` Edge Function (HTTP routes + PostgREST store + Stellar RPC verifier),
 SEP-10 login wiring, VTpass bill verification and the contract event
-indexer/orchestration are written and tested (106 Deno tests). Schema + RLS
+indexer/orchestration are written and tested (109 Deno tests). Schema + RLS
 verified against a throwaway native Postgres cluster (no Docker on this
-machine): all six migrations and four RLS/schema test files run together.
+machine): all seven migrations and four RLS/schema test files run together.
 
 Both HTTP functions answer CORS preflight (without it a deployed browser
 never sends the signed SEP-10 POST), every outbound fetch has a timeout,
