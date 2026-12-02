@@ -19,10 +19,10 @@ a self-issued, Supabase-compatible session JWT — see
 why, and `supabase/functions/sep10-auth/README.md` for the flow.
 
 This repo is one of four:
-- [billsteady-web](https://github.com/BillSteady/billsteady-web): the wallet-connect + pay-bill UI
+- [billsteady-web](https://github.com/willy45590/billsteady-web): the wallet-connect + pay-bill UI
 - **billsteady-backend** (this repo): Supabase (Postgres, Auth, Edge Functions)
-- [billsteady-contracts](https://github.com/BillSteady/billsteady-contracts): the BillPaymentRouter Soroban contract
-- [billsteady-landing](https://github.com/BillSteady/billsteady-landing): the public landing page
+- [billsteady-contracts](https://github.com/willy45590/billsteady-contracts): the BillPaymentRouter Soroban contract
+- [billsteady-landing](https://github.com/willy45590/billsteady-landing): the public landing page
 
 ## Stack
 - Supabase: Postgres, Edge Functions (TypeScript) — GoTrue/Supabase Auth is
