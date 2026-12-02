@@ -39,6 +39,15 @@ import { createVtpassClient } from "../_shared/vtpass.ts";
 const DEFAULT_QUOTE_TTL_SECONDS = 600;
 const DEFAULT_STELLAR_RPC_URL = "https://soroban-testnet.stellar.org";
 
+// The Stellar Asset Contract (SAC) addresses `pay()` may move, for the two
+// supported assets. These are testnet defaults, mirroring the web app's
+// testnet defaults (src/lib/stellar.ts) - on mainnet both MUST be set via
+// env, exactly as the web requires VITE_ROUTER_CONTRACT_ID/VITE_USDC_ISSUER.
+// Confirmed against Circle's published Stellar testnet USDC issuer and the
+// native SAC address, not guessed.
+const XLM_NATIVE_TESTNET = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+const USDC_TESTNET_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+
 function requireEnv(name: string): string {
   const value = Deno.env.get(name);
   if (!value) throw new Error(`missing required env var ${name}`);
@@ -117,11 +126,16 @@ export function buildDeps(): ApiDeps {
   return {
     ...store,
     jwtSecret: requireEnv("SESSION_JWT_SECRET"),
+    jwtIssuer: Deno.env.get("SESSION_JWT_ISSUER") ?? "billsteady",
     now: () => new Date(),
     quoteTtlSeconds: positiveIntEnv("QUOTE_TTL_SECONDS", DEFAULT_QUOTE_TTL_SECONDS),
     generateOrderRef: () => crypto.getRandomValues(new Uint8Array(32)),
     verifyBillerCustomer,
     getRates: () => fetchNgnRates(),
+    expectedTokenAddress: (assetCode) =>
+      assetCode === "XLM"
+        ? (Deno.env.get("XLM_TOKEN_ADDRESS") ?? XLM_NATIVE_TESTNET)
+        : (Deno.env.get("USDC_TOKEN_ADDRESS") ?? USDC_TESTNET_SAC),
     async verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string) {
       try {
         return await verifyOnchain(txHash, expectedOrderRefHex);

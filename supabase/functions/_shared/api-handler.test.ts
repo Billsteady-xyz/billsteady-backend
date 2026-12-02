@@ -38,6 +38,11 @@ const MTN: Biller = {
 const USER_A = { id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", address: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" };
 const USER_B = { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", address: "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" };
 
+// The SAC addresses `pay()` may move for each asset (testnet values). The
+// handler must reject an event whose token is not the order's asset.
+const USDC_TOKEN = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+const XLM_TOKEN = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+
 function orderRef(byte = 0x11): Uint8Array {
   return new Uint8Array(32).fill(byte);
 }
@@ -54,6 +59,7 @@ function eventFor(refHex = "11".repeat(32), overrides: Partial<BillPaidEvent> = 
     billerId: "ikeja_electric",
     orderRef: hexToBytes(refHex),
     amountStroops: 123_333_334n,
+    token: USDC_TOKEN,
     ...overrides,
   };
 }
@@ -90,8 +96,10 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
 
   const deps: ApiDeps = {
     jwtSecret: JWT_SECRET,
+    jwtIssuer: "billsteady-test",
     now: () => now,
     quoteTtlSeconds: opts.quoteTtlSeconds ?? 600,
+    expectedTokenAddress: (assetCode) => (assetCode === "XLM" ? XLM_TOKEN : USDC_TOKEN),
     // Unique per call, like the real crypto.getRandomValues-based generator -
     // two orders must never share an order_ref (the DB enforces UNIQUE too).
     generateOrderRef: () => orderRef(++refCounter),
@@ -520,11 +528,12 @@ Deno.test("POST /:id/onchain-confirmed: rejects a mismatched order_ref and never
   assertEquals(order.status, "quote");
 });
 
-Deno.test("POST /:id/onchain-confirmed: rejects underpayment, a different payer and a different biller", async () => {
+Deno.test("POST /:id/onchain-confirmed: rejects underpayment, a different payer, biller and asset", async () => {
   const cases: Array<{ patch: Partial<BillPaidEvent>; code: string }> = [
     { patch: { amountStroops: 123_333_333n }, code: "underpaid" },
     { patch: { payer: USER_B.address }, code: "payer_mismatch" },
     { patch: { billerId: "mtn" }, code: "biller_mismatch" },
+    { patch: { token: XLM_TOKEN }, code: "asset_mismatch" },
   ];
 
   for (const { patch, code } of cases) {

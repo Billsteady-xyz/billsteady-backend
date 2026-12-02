@@ -56,31 +56,55 @@ export async function handleConfirmedOnchainPayment(
     return { ok: false, reason: `no payment_order matches order_ref ${orderRefHex}` };
   }
 
-  const toFunded = transition(order.status, "funded");
-  if (!toFunded.ok) {
-    // Most commonly: the order is already "funded" or past it, because
-    // this is a redelivered/duplicate event (RPC getEvents re-polled past
-    // an already-processed ledger range, or the caller retried). Rejecting
-    // the transition here - not calling VTpass again - is what makes
-    // double-paying a biller on a duplicate event impossible, the same
-    // idempotency principle as the UNIQUE constraint on order_ref itself.
-    return { ok: false, reason: toFunded.reason, orderId: order.id };
+  // Reach a durable "funded" state before VTpass can ever be called.
+  //
+  // - "quote"  -> this is a fresh confirmation: transition and record the
+  //               on-chain tx, exactly as before.
+  // - "funded" -> a redelivered event for an order that was already marked
+  //               funded (a crash between markOrderFunded and settlement,
+  //               an RPC re-poll, or a client retry). Resume from here
+  //               rather than abandon the order in a stuck "funded" state:
+  //               the one rule is that once funds land, we settle or refund.
+  // - anything past "funded" -> already settled or refunded; never call
+  //               VTpass again on a redelivered event.
+  let status = order.status;
+  if (status === "quote") {
+    const toFunded = transition(status, "funded");
+    if (!toFunded.ok) {
+      return { ok: false, reason: toFunded.reason, orderId: order.id };
+    }
+    // The on-chain payment is now durably recorded as funded. Only after
+    // this await resolves does VTpass ever get called.
+    await deps.markOrderFunded(order.id, onchainTxHash);
+    status = "funded";
+  } else if (status !== "funded") {
+    return { ok: false, reason: `order already ${status}`, orderId: order.id };
   }
 
-  // The on-chain payment is now durably recorded as funded. Only after
-  // this await resolves does VTpass ever get called.
-  await deps.markOrderFunded(order.id, onchainTxHash);
-
-  const toPaying = transition("funded", "paying");
+  const toPaying = transition(status, "paying");
   if (!toPaying.ok) {
     // Unreachable given LEGAL_TRANSITIONS (funded -> paying is always
     // legal), but handled explicitly rather than assumed, matching how
     // every other transition in this file is checked.
     return { ok: false, reason: toPaying.reason, orderId: order.id };
   }
+  // markOrderPaying is a conditional UPDATE (status = 'funded'); if a
+  // concurrent worker already resumed this order, this throws
+  // OrderRaceError and the loser must not call VTpass again.
   await deps.markOrderPaying(order.id);
 
-  const result = await deps.payViaVtpass(order);
+  let result: VtpassPayResult | { error: string };
+  try {
+    result = await deps.payViaVtpass(order);
+  } catch (err) {
+    // A thrown error (network timeout, an unexpected 5xx not wrapped as
+    // VtpassError) must not leave the order stuck in "paying" - record the
+    // failure so it lands in "failed" (refund owed), same as an {error}.
+    const reason = err instanceof Error ? err.message : String(err);
+    await deps.markOrderFailed(order.id, reason);
+    return { ok: false, reason, orderId: order.id };
+  }
+
   if ("error" in result) {
     await deps.markOrderFailed(order.id, result.error);
     return { ok: false, reason: result.error, orderId: order.id };

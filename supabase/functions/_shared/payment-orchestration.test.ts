@@ -3,7 +3,13 @@ import { handleConfirmedOnchainPayment, type OrchestrationDeps, type PaymentOrde
 import type { BillPaidEvent } from "./payment-event-indexer.ts";
 
 function makeEvent(orderRef: Uint8Array): BillPaidEvent {
-  return { payer: "GPAYER", billerId: "ikeja-electric", orderRef, amountStroops: 246000000n };
+  return {
+    payer: "GPAYER",
+    billerId: "ikeja-electric",
+    orderRef,
+    amountStroops: 246000000n,
+    token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+  };
 }
 
 function quoteOrder(overrides: Partial<PaymentOrderRow> = {}): PaymentOrderRow {
@@ -80,16 +86,45 @@ Deno.test("handleConfirmedOnchainPayment: no matching order means VTpass is neve
   assertEquals(vtpassCalled, false);
 });
 
-Deno.test("handleConfirmedOnchainPayment: a duplicate/redelivered event (order already funded) never calls VTpass again", async () => {
-  const order = quoteOrder({ status: "funded" }); // already processed once
-  let vtpassCalled = false;
+Deno.test("handleConfirmedOnchainPayment: an already-funded order resumes settlement instead of staying stuck", async () => {
+  // A crash between markOrderFunded and settlement leaves the row "funded".
+  // A redelivered event (client retry / RPC re-poll) must resume from here -
+  // the one rule is that once funds land, we settle or refund.
+  const order = quoteOrder({ status: "funded" });
   let markFundedCalled = false;
+  const callLog: string[] = [];
 
   const deps: OrchestrationDeps = {
     getOrderByOrderRefHex: async () => order,
     markOrderFunded: async () => {
       markFundedCalled = true;
     },
+    markOrderPaying: async () => {
+      callLog.push("markOrderPaying");
+      order.status = "paying";
+    },
+    payViaVtpass: async () => {
+      callLog.push("payViaVtpass");
+      return { providerRef: "x", receipt: {} };
+    },
+    markOrderPaid: async () => {
+      callLog.push("markOrderPaid");
+    },
+    markOrderFailed: async () => {},
+  };
+
+  const result = await handleConfirmedOnchainPayment(makeEvent(crypto.getRandomValues(new Uint8Array(32))), "tx", deps);
+  assertEquals(result.ok, true);
+  assertEquals(markFundedCalled, false, "resume must not re-run quote->funded (already funded)");
+  assertEquals(callLog, ["markOrderPaying", "payViaVtpass", "markOrderPaid"]);
+});
+
+Deno.test("handleConfirmedOnchainPayment: an order past funded never calls VTpass again", async () => {
+  const order = quoteOrder({ status: "paid" });
+  let vtpassCalled = false;
+  const deps: OrchestrationDeps = {
+    getOrderByOrderRefHex: async () => order,
+    markOrderFunded: async () => {},
     markOrderPaying: async () => {},
     payViaVtpass: async () => {
       vtpassCalled = true;
@@ -101,8 +136,34 @@ Deno.test("handleConfirmedOnchainPayment: a duplicate/redelivered event (order a
 
   const result = await handleConfirmedOnchainPayment(makeEvent(crypto.getRandomValues(new Uint8Array(32))), "tx", deps);
   assertEquals(result.ok, false);
-  assertEquals(vtpassCalled, false, "a duplicate event must never trigger a second VTpass payment");
-  assertEquals(markFundedCalled, false, "quote->funded is the only legal entry; funded->funded is rejected before any write");
+  assertEquals(vtpassCalled, false, "a settled order must never be settled twice");
+});
+
+Deno.test("handleConfirmedOnchainPayment: a thrown VTpass error marks the order failed, not stuck in paying", async () => {
+  const order = quoteOrder();
+  let failedReason = "";
+  const deps: OrchestrationDeps = {
+    getOrderByOrderRefHex: async () => order,
+    markOrderFunded: async () => {
+      order.status = "funded";
+    },
+    markOrderPaying: async () => {
+      order.status = "paying";
+    },
+    payViaVtpass: async () => {
+      throw new Error("network timeout");
+    },
+    markOrderPaid: async () => {
+      throw new Error("must not be called");
+    },
+    markOrderFailed: async (_id, reason) => {
+      failedReason = reason;
+    },
+  };
+
+  const result = await handleConfirmedOnchainPayment(makeEvent(crypto.getRandomValues(new Uint8Array(32))), "tx", deps);
+  assertEquals(result.ok, false);
+  assertEquals(failedReason, "network timeout");
 });
 
 Deno.test("handleConfirmedOnchainPayment: a VTpass failure marks the order failed, not paid", async () => {

@@ -100,12 +100,21 @@ export interface ApiStore {
 
 export interface ApiDeps extends ApiStore {
   jwtSecret: string;
+  /** The `iss` claim our own tokens carry (SESSION_JWT_ISSUER). Verified on
+   * every request so a GoTrue-issued token signed with the same secret is
+   * not accepted. */
+  jwtIssuer: string;
   now: () => Date;
   quoteTtlSeconds: number;
   generateOrderRef: () => Uint8Array;
   verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification>;
   getRates(): Promise<NgnRates>;
   verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<BillPaidEvent>;
+  /** The SAC address (C...) `pay()` must use for a given asset. The handler
+   * checks the on-chain event's token against this, so an amount in the
+   * wrong asset (a worthless self-minted token, or XLM when USDC was
+   * quoted) can never confirm an order. */
+  expectedTokenAddress(assetCode: AssetCode): string;
 }
 
 export class ApiError extends Error {
@@ -209,7 +218,7 @@ function requireStellarAddress(body: Record<string, unknown>, field: string): st
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TX_HASH_RE = /^[0-9a-f]{64}$/;
 
-async function authenticate(req: Request, secret: string): Promise<{ userId: string; stellarAddress: string }> {
+async function authenticate(req: Request, secret: string, expectedIssuer: string): Promise<{ userId: string; stellarAddress: string }> {
   const header = req.headers.get("authorization") ?? "";
   if (!header.toLowerCase().startsWith("bearer ")) {
     throw new ApiError(401, "missing bearer token", "unauthorized");
@@ -217,7 +226,7 @@ async function authenticate(req: Request, secret: string): Promise<{ userId: str
   const token = header.slice("bearer ".length).trim();
   if (!token) throw new ApiError(401, "missing bearer token", "unauthorized");
 
-  const result = await verifySessionJwt(token, secret);
+  const result = await verifySessionJwt(token, secret, expectedIssuer);
   if (!result.ok) throw new ApiError(401, "invalid or expired session", "unauthorized");
   return { userId: result.claims.sub, stellarAddress: result.claims.stellar_address };
 }
@@ -228,7 +237,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
   }
 
   try {
-    const user = await authenticate(req, deps.jwtSecret);
+    const user = await authenticate(req, deps.jwtSecret, deps.jwtIssuer);
     const url = new URL(req.url);
     const segments = routePath(url.pathname).split("/").filter(Boolean);
 
@@ -339,10 +348,13 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       const order = await deps.getOrderForUser(orderId, user.userId);
       if (!order) throw new ApiError(404, "order not found", "not_found");
 
-      // Idempotent: a retried confirmation for an order that has already
-      // moved past `quote` returns its current state, without re-verifying
-      // or re-settling. This is what makes a duplicate client retry safe.
-      if (order.status !== "quote") return json(serializeOrder(order), 200);
+      // Idempotent short-circuit for orders that are already settled or
+      // refunded. "quote" and "funded" both proceed: "funded" is the resume
+      // path (funds landed and were recorded, but settlement did not
+      // complete on the previous attempt - see payment-orchestration.ts).
+      if (order.status !== "quote" && order.status !== "funded") {
+        return json(serializeOrder(order), 200);
+      }
 
       const alreadyLinked = await deps.findOrderByTxHash(txHash);
       if (alreadyLinked && alreadyLinked.id !== order.id) {
@@ -353,8 +365,8 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
 
       // The order_ref is the unguessable 32-byte link between this row and
       // the on-chain call. Everything else below narrows the event to this
-      // exact payer/biller; the amount check allows overpayment (rounding
-      // or a generous payer) but never underpayment.
+      // exact payer/biller/asset; the amount check allows overpayment
+      // (rounding or a generous payer) but never underpayment.
       if (orderRefToHex(event.orderRef) !== order.orderRefHex) {
         throw new ApiError(400, "the on-chain payment does not match this order reference", "order_ref_mismatch");
       }
@@ -363,6 +375,17 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       }
       if (event.payer !== order.stellarAddress) {
         throw new ApiError(400, "the on-chain payment came from a different wallet", "payer_mismatch");
+      }
+      // The critical asset check: the amount alone is meaningless if it
+      // moved in the wrong token. Without this, a payer could settle an
+      // order with a worthless self-minted token and have a real bill paid
+      // on the merchant-of-record's money.
+      if (event.token !== deps.expectedTokenAddress(order.assetCode)) {
+        throw new ApiError(
+          400,
+          `the on-chain payment used the wrong asset: the order expects ${order.assetCode}`,
+          "asset_mismatch",
+        );
       }
       if (event.amountStroops < order.assetAmountStroops) {
         throw new ApiError(

@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
-import { Keypair, nativeToScVal, xdr } from "npm:@stellar/stellar-sdk@13";
+import { Address, Keypair, nativeToScVal, xdr } from "npm:@stellar/stellar-sdk@13";
 import { OnchainVerificationError, createOnchainVerifier } from "./stellar-rpc.ts";
 import { orderRefToHex } from "./payment-event-indexer.ts";
 
@@ -9,6 +9,15 @@ const TX_HASH = "ab".repeat(32);
 
 const PAYER = Keypair.random().publicKey();
 const ORDER_REF = new Uint8Array(32).fill(0x2a);
+// stellar-sdk v13 (the backend's pinned version) cannot decode a C... string
+// back to its 32-byte hash (no StrKey.decodeContractId) nor encode one via
+// nativeToScVal("C...", { type: "address" }). Build the contract-address
+// ScVal with Address.contract and read its string form - which is exactly
+// what scValToNative returns on the decode side (see the probe), so this is
+// what the real event's `token` field decodes to.
+const TOKEN_BYTES = new Uint8Array(32).fill(0xab);
+const TOKEN_ADDRESS = Address.contract(Buffer.from(TOKEN_BYTES));
+const TOKEN = TOKEN_ADDRESS.toString();
 
 function b64(value: xdr.ScVal): string {
   return value.toXDR("base64");
@@ -34,6 +43,10 @@ function billPaidEvent(opts: {
     new xdr.ScMapEntry({
       key: xdr.ScVal.scvSymbol("amount"),
       val: nativeToScVal(opts.amount ?? 300n, { type: "i128" }),
+    }),
+    new xdr.ScMapEntry({
+      key: xdr.ScVal.scvSymbol("token"),
+      val: TOKEN_ADDRESS.toScVal(),
     }),
   ]);
 
@@ -113,6 +126,7 @@ Deno.test("verifies a real soroban-encoded BillPaid event for the given tx", asy
   // container type.
   assertEquals(Array.from(event.orderRef), Array.from(ORDER_REF));
   assertEquals(event.amountStroops, 300n);
+  assertEquals(event.token, TOKEN);
 
   assertEquals(calls[0].method, "getTransaction");
   assertEquals(calls[0].params.hash, TX_HASH);

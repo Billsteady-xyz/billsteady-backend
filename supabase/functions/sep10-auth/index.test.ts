@@ -58,7 +58,7 @@ Deno.test("POST with a valid signed challenge issues a session JWT for the right
   assertEquals(verifyRes.status, 200);
   const { token } = await verifyRes.json();
 
-  const verified = await verifySessionJwt(token, deps.jwtSecret);
+  const verified = await verifySessionJwt(token, deps.jwtSecret, deps.jwtIssuer);
   assert(verified.ok);
   if (verified.ok) {
     assertEquals(verified.claims.sub, `user-for-${client.publicKey()}`);

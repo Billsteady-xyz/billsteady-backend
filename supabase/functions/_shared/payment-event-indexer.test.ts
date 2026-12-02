@@ -11,33 +11,44 @@ function validEvent(overrides: Partial<Record<string, unknown>> = {}): RpcEventL
   return {
     type: "contract",
     topic: ["bill_paid", "GABCDEXAMPLE", "ikeja_electric"],
-    value: { order_ref: validOrderRef(), amount: 1850000000n },
+    value: {
+      order_ref: validOrderRef(),
+      amount: 1850000000n,
+      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    },
     ...overrides,
   } as RpcEventLike;
 }
 
-Deno.test("parseBillPaidEvent: parses the real map-shaped data (order_ref/amount by field name)", () => {
+Deno.test("parseBillPaidEvent: parses the real map-shaped data (order_ref/amount/token by field name)", () => {
   const orderRef = validOrderRef();
-  const parsed = parseBillPaidEvent(validEvent({ value: { order_ref: orderRef, amount: 1850000000n } }));
+  const token = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+  const parsed = parseBillPaidEvent(validEvent({ value: { order_ref: orderRef, amount: 1850000000n, token } }));
 
   assertEquals(parsed?.payer, "GABCDEXAMPLE");
   assertEquals(parsed?.billerId, "ikeja_electric");
   assertEquals(parsed?.orderRef, orderRef);
   assertEquals(parsed?.amountStroops, 1850000000n);
+  assertEquals(parsed?.token, token);
 });
 
 Deno.test("parseBillPaidEvent: matches the exact map shape in the contract's generated test snapshot", () => {
   // From router/test_snapshots/test/bill_paid_event_emitted_with_correct_shape_on_success.1.json:
-  // topics ["bill_paid", Address, Symbol("DISCO_IKEJA")], data {amount: i128, order_ref: bytes32}.
+  // topics ["bill_paid", Address, Symbol("DISCO_IKEJA")], data {amount: i128, order_ref: bytes32, token: Address}.
   const orderRef = new Uint8Array(32).fill(0x2a);
   const parsed = parseBillPaidEvent({
     type: "contract",
     topic: ["bill_paid", "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARQG5", "DISCO_IKEJA"],
-    value: { amount: 300n, order_ref: orderRef },
+    value: {
+      amount: 300n,
+      order_ref: orderRef,
+      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    },
   });
   assertEquals(parsed?.billerId, "DISCO_IKEJA");
   assertEquals(parsed?.amountStroops, 300n);
   assertEquals(orderRefToHex(parsed!.orderRef), "2a".repeat(32));
+  assertEquals(parsed?.token, "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA");
 });
 
 Deno.test("parseBillPaidEvent: rejects the old array-shaped data (guards against regressing to it)", () => {
@@ -65,6 +76,19 @@ Deno.test("parseBillPaidEvent: rejects missing or zero/negative amount", () => {
   assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef() } })), null);
   assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef(), amount: 0n } })), null);
   assertEquals(parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef(), amount: -1n } })), null);
+});
+
+Deno.test("parseBillPaidEvent: rejects a missing or malformed token (asset)", () => {
+  // No token field at all - the asset is what the backend must verify.
+  assertEquals(
+    parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef(), amount: 1n } })),
+    null,
+  );
+  // A token that isn't a C... contract address.
+  assertEquals(
+    parseBillPaidEvent(validEvent({ value: { order_ref: validOrderRef(), amount: 1n, token: "G..." } })),
+    null,
+  );
 });
 
 Deno.test("orderRefToHex / orderRefFromHex round-trip", () => {

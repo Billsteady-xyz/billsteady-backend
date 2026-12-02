@@ -98,9 +98,13 @@ export async function issueSessionJwt(opts: {
 
 export type VerifyResult =
   | { ok: true; claims: SupabaseSessionClaims }
-  | { ok: false; reason: "malformed" | "bad_signature" | "expired" };
+  | { ok: false; reason: "malformed" | "bad_signature" | "expired" | "invalid_claims" };
 
-export async function verifySessionJwt(token: string, secret: string): Promise<VerifyResult> {
+export async function verifySessionJwt(
+  token: string,
+  secret: string,
+  expectedIssuer: string,
+): Promise<VerifyResult> {
   const parts = token.split(".");
   if (parts.length !== 3) return { ok: false, reason: "malformed" };
   const [encodedHeader, encodedPayload, encodedSig] = parts;
@@ -128,6 +132,21 @@ export async function verifySessionJwt(token: string, secret: string): Promise<V
   // treated as "not yet expired".
   if (!Number.isFinite(claims.exp) || claims.exp < now) {
     return { ok: false, reason: "expired" };
+  }
+
+  // The signature is valid, but a token is only *our* session if the
+  // claims match what issueSessionJwt produces. This is what stops a
+  // GoTrue-issued token (validly signed with the same project JWT secret)
+  // from being accepted: GoTrue sets a different role/aud/iss and has no
+  // stellar_address. Without this, an operator who sets SESSION_JWT_SECRET
+  // to the project JWT secret (as the docs suggest) would accept any
+  // email/password signup token on the API.
+  if (claims.role !== "authenticated") return { ok: false, reason: "invalid_claims" };
+  if (claims.aud !== "authenticated") return { ok: false, reason: "invalid_claims" };
+  if (claims.iss !== expectedIssuer) return { ok: false, reason: "invalid_claims" };
+  if (typeof claims.sub !== "string" || claims.sub.length === 0) return { ok: false, reason: "invalid_claims" };
+  if (typeof claims.stellar_address !== "string" || !/^G[A-Z2-7]{55}$/.test(claims.stellar_address)) {
+    return { ok: false, reason: "invalid_claims" };
   }
 
   return { ok: true, claims };
