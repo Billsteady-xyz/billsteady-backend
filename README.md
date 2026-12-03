@@ -1,7 +1,7 @@
 # BillSteady Backend
 
 Supabase backend (Postgres, Edge Functions) for
-[BillSteady](https://github.com/willy45590/billsteady-web): pay real
+[BillSteady](https://github.com/Billsteady-xyz/billsteady-web): pay real
 Nigerian bills — electricity, airtime, data, school fees — directly from a
 Stellar wallet, in XLM or USDC, non-custodially.
 
@@ -9,7 +9,7 @@ Stellar wallet, in XLM or USDC, non-custodially.
 
 BillSteady pivoted from a naira-only, no-crypto bill planner to this. See
 [CLAUDE.md](CLAUDE.md) and
-[billsteady-landing's CLAUDE.md](https://github.com/willy45590/billsteady-landing/blob/main/CLAUDE.md)
+[billsteady-landing's CLAUDE.md](https://github.com/Billsteady-xyz/billsteady-landing/blob/main/CLAUDE.md)
 for the full reasoning. This README describes the backend as it exists
 after that pivot; the prior naira-planner version is still in git history
 (commits up to `027c04a`) if useful context, but nothing below assumes it.
@@ -217,9 +217,9 @@ VTpass responses are only accepted on the documented `000` business code.
 
 ## Related repos
 
-- [billsteady-web](https://github.com/willy45590/billsteady-web) — the wallet-connect + pay-bill UI
-- [billsteady-contracts](https://github.com/willy45590/billsteady-contracts) — the BillPaymentRouter Soroban contract
-- [billsteady-landing](https://github.com/willy45590/billsteady-landing) — the public landing page
+- [billsteady-web](https://github.com/Billsteady-xyz/billsteady-web) — the wallet-connect + pay-bill UI
+- [billsteady-contracts](https://github.com/Billsteady-xyz/billsteady-contracts) — the BillPaymentRouter Soroban contract
+- [billsteady-landing](https://github.com/Billsteady-xyz/billsteady-landing) — the public landing page
 
 ## License
 
