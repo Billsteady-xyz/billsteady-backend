@@ -40,7 +40,7 @@ const USER_B = { id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", address: "GBBBBBBBB
 
 // The SAC addresses `pay()` may move for each asset (testnet values). The
 // handler must reject an event whose token is not the order's asset.
-const USDC_TOKEN = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+const USDC_TOKEN = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 const XLM_TOKEN = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 
 function orderRef(byte = 0x11): Uint8Array {

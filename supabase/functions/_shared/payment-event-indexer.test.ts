@@ -14,7 +14,7 @@ function validEvent(overrides: Partial<Record<string, unknown>> = {}): RpcEventL
     value: {
       order_ref: validOrderRef(),
       amount: 1850000000n,
-      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     },
     ...overrides,
   } as RpcEventLike;
@@ -22,7 +22,7 @@ function validEvent(overrides: Partial<Record<string, unknown>> = {}): RpcEventL
 
 Deno.test("parseBillPaidEvent: parses the real map-shaped data (order_ref/amount/token by field name)", () => {
   const orderRef = validOrderRef();
-  const token = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+  const token = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
   const parsed = parseBillPaidEvent(validEvent({ value: { order_ref: orderRef, amount: 1850000000n, token } }));
 
   assertEquals(parsed?.payer, "GABCDEXAMPLE");
@@ -42,13 +42,13 @@ Deno.test("parseBillPaidEvent: matches the exact map shape in the contract's gen
     value: {
       amount: 300n,
       order_ref: orderRef,
-      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+      token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
     },
   });
   assertEquals(parsed?.billerId, "DISCO_IKEJA");
   assertEquals(parsed?.amountStroops, 300n);
   assertEquals(orderRefToHex(parsed!.orderRef), "2a".repeat(32));
-  assertEquals(parsed?.token, "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA");
+  assertEquals(parsed?.token, "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA");
 });
 
 Deno.test("parseBillPaidEvent: rejects the old array-shaped data (guards against regressing to it)", () => {

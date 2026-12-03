@@ -46,7 +46,7 @@ const DEFAULT_STELLAR_RPC_URL = "https://soroban-testnet.stellar.org";
 // Confirmed against Circle's published Stellar testnet USDC issuer and the
 // native SAC address, not guessed.
 const XLM_NATIVE_TESTNET = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
-const USDC_TESTNET_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA";
+const USDC_TESTNET_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 
 function requireEnv(name: string): string {
   const value = Deno.env.get(name);

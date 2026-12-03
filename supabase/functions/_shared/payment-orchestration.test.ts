@@ -8,7 +8,7 @@ function makeEvent(orderRef: Uint8Array): BillPaidEvent {
     billerId: "ikeja-electric",
     orderRef,
     amountStroops: 246000000n,
-    token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6UUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
   };
 }
 
