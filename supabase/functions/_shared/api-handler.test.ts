@@ -165,10 +165,6 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
       return order && state.owners.get(order.id) === userId ? order : null;
     },
 
-    async findOrderByTxHash(txHash: string) {
-      return state.orders.find((o) => o.onchainTxHash === txHash) ?? null;
-    },
-
     orchestration: {
       async getOrderByOrderRefHex(hex: string) {
         const order = state.orders.find((o) => o.orderRefHex === hex);
@@ -602,29 +598,31 @@ Deno.test("POST /:id/onchain-confirmed: losing the status race returns the winne
   assertEquals(state.calls, [`markOrderFunded(${order.id})`]);
 });
 
-Deno.test("POST /:id/onchain-confirmed: a tx already linked to another order is rejected", async () => {
+Deno.test("POST /:id/onchain-confirmed: cross-order reuse is caught by order_ref, not a tx-hash lock", async () => {
   const { deps, state } = fakeDeps();
   const token = await tokenFor(USER_A);
   const first = await createOrderFor(deps, token, { idempotencyKey: "one" });
   const second = await createOrderFor(deps, token, { idempotencyKey: "two" });
   const txHash = "56".repeat(32);
+  // This tx funded `first` only (one event, first's order_ref).
   state.events.set(txHash, eventFor(first.orderRefHex));
 
-  // Fund the first order with this tx.
   const ok = await handleApiRequest(
     apiRequest("POST", `/payment-orders/${first.id}/onchain-confirmed`, { token, body: { txHash } }),
     deps,
   );
   assertEquals(ok.status, 200);
 
-  // A second order cannot claim the same tx, even if the event matches its
-  // own order_ref (it doesn't here - the tx-reuse check fires first).
-  const reused = await handleApiRequest(
+  // A second order citing the same tx is no longer 409-rejected: the tx's
+  // event carries first's order_ref, not second's, so the order_ref check
+  // rejects it. A batched tx (one tx, two pay ops, two order_refs) is legal
+  // and would pass; the unguessable order_ref is the guard, not the tx hash.
+  const secondRes = await handleApiRequest(
     apiRequest("POST", `/payment-orders/${second.id}/onchain-confirmed`, { token, body: { txHash } }),
     deps,
   );
-  assertEquals(reused.status, 409);
-  assertEquals((await reused.json()).code, "tx_reused");
+  assertEquals(secondRes.status, 400);
+  assertEquals((await secondRes.json()).code, "order_ref_mismatch");
 });
 
 Deno.test("POST /:id/onchain-confirmed: another user's order is indistinguishable from a missing one", async () => {

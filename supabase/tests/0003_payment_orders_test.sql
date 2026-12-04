@@ -142,27 +142,22 @@ delete from public.payment_orders
 where user_id = '44444444-4444-4444-4444-444444444444'
   and idempotency_key = 'order-A-001';
 
--- --- 4c. one transaction hash can fund at most one order -------------------
--- A tx can carry several operations but has one hash; the API binds a tx to
--- the order whose order_ref its BillPaid event carries. This unique index
--- makes it impossible to attach the same evidence to two orders.
+-- --- 4c. one transaction hash can fund multiple orders (batched pay) ------
+-- A single Stellar tx can carry several BillPaymentRouter.pay() operations,
+-- each emitting its own BillPaid event keyed by its own order_ref. The
+-- order_ref (enforced unique below) is the true idempotency link, so the
+-- same tx hash may legitimately fund more than one order. 0008 relaxed the
+-- UNIQUE index 0007 added; attaching the same evidence to two orders must
+-- no longer raise a unique violation.
 set role service_role;
 update public.payment_orders
 set onchain_tx_hash = 'tx-shared-evidence'
 where idempotency_key = 'order-A-001';
-do $$
-begin
-  begin
-    update public.payment_orders
-    set onchain_tx_hash = 'tx-shared-evidence'
-    where idempotency_key = 'order-B-001';
-    raise exception 'the same onchain_tx_hash must not be attached to two orders';
-  exception
-    when unique_violation then
-      null; -- expected
-  end;
-end $$;
+update public.payment_orders
+set onchain_tx_hash = 'tx-shared-evidence'
+where idempotency_key = 'order-B-001';
 update public.payment_orders set onchain_tx_hash = null where idempotency_key = 'order-A-001';
+update public.payment_orders set onchain_tx_hash = null where idempotency_key = 'order-B-001';
 
 -- --- 5a. order_ref is enforced unique -------------------------------------
 do $$

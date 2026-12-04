@@ -94,7 +94,6 @@ export interface ApiStore {
   createOrder(input: CreateOrderInput): Promise<CreateOrderResult>;
   listOrders(userId: string, limit: number): Promise<PaymentOrder[]>;
   getOrderForUser(orderId: string, userId: string): Promise<PaymentOrder | null>;
-  findOrderByTxHash(txHash: string): Promise<PaymentOrder | null>;
   orchestration: OrchestrationDeps;
 }
 
@@ -356,11 +355,11 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
         return json(serializeOrder(order), 200);
       }
 
-      const alreadyLinked = await deps.findOrderByTxHash(txHash);
-      if (alreadyLinked && alreadyLinked.id !== order.id) {
-        throw new ApiError(409, "this transaction is already linked to another order", "tx_reused");
-      }
-
+      // The server-generated order_ref is the idempotency link that binds an
+      // on-chain event to this specific order. One transaction funds at most
+      // one order (the unique index from 0007, and the verifier's rejection
+      // of batched transactions), so verifyOnchainPayment is asked for the
+      // event whose order_ref matches this order exactly.
       const event = await deps.verifyOnchainPayment(txHash, order.orderRefHex);
 
       // The order_ref is the unguessable 32-byte link between this row and

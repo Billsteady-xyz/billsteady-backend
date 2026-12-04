@@ -151,11 +151,13 @@ Deno.test("normalizes an uppercase tx hash", async () => {
   assertEquals(calls[0].params.hash, TX_HASH);
 });
 
-Deno.test("selects the BillPaid event matching the supplied order ref in a multi-payment tx", async () => {
-  // One Stellar transaction can hold many operations; every operation shares
-  // the tx hash. A batched pay(A) + pay(B) therefore yields two events with
-  // the same hash. The verifier must return the one for the order being
-  // confirmed, not simply the first event in the ledger.
+Deno.test("a tx with more than one BillPaid event (a batched pay) is rejected as ambiguous", async () => {
+  // One Stellar transaction can hold many operations, so a batched pay(A) +
+  // pay(B) yields two events sharing one hash. That must be rejected rather
+  // than resolved by order ref: onchain_tx_hash is UNIQUE (0007), so only one
+  // of the two orders could ever be funded - silently selecting one would
+  // confirm order A and leave order B stranded in `quote` with its funds
+  // already moved on-chain. Fail closed for both.
   const refA = new Uint8Array(32).fill(0x01);
   const refB = new Uint8Array(32).fill(0x02);
   const { verify } = verifierWith({
@@ -168,9 +170,8 @@ Deno.test("selects the BillPaid event matching the supplied order ref in a multi
     }),
   });
 
-  const event = await verify(TX_HASH, orderRefToHex(refB));
-  assertEquals(event.amountStroops, 200n);
-  assertEquals(Array.from(event.orderRef), Array.from(refB));
+  const err = await assertRejects(() => verify(TX_HASH, orderRefToHex(refB)), OnchainVerificationError);
+  assertEquals((err as OnchainVerificationError).code, "ambiguous_event");
 });
 
 Deno.test("a tx that paid a different order ref is rejected for this order", async () => {

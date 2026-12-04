@@ -212,15 +212,6 @@ Deno.test("listOrders: only the caller's orders, newest first, capped", async ()
   assertEquals(calls[0].params.limit, 50);
 });
 
-Deno.test("findOrderByTxHash: looks up the indexed hash column", async () => {
-  const { client, calls } = fakeClient({ select: () => [orderRow({ onchain_tx_hash: "ab".repeat(32) })] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
-
-  const order = await store.findOrderByTxHash("ab".repeat(32));
-  assertEquals(order?.onchainTxHash, "ab".repeat(32));
-  assertEquals(calls[0].params.onchain_tx_hash, `eq.${"ab".repeat(32)}`);
-});
-
 Deno.test("orchestration: getOrderByOrderRefHex returns the VTpass service id, not the on-chain id", async () => {
   const { client, calls } = fakeClient({ select: () => [orderRow()] });
   const store = createApiStore(client, { payViaVtpass: NO_PAY });
@@ -252,6 +243,26 @@ Deno.test("markOrderFunded: conditional on status=quote, and a lost race throws 
     () => losing.orchestration.markOrderFunded(orderRow().id, "ab".repeat(32)),
     OrderRaceError,
   );
+});
+
+Deno.test("markOrderFunded: a tx hash already funding another order is a clean 409, not a raw 23505", async () => {
+  const { client } = fakeClient({
+    update: () => {
+      throw new PostgrestError(
+        409,
+        { code: "23505", details: 'Key (onchain_tx_hash)=(abab...) already exists.' },
+        "duplicate key value violates unique constraint",
+      );
+    },
+  });
+  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+
+  const err = await assertRejects(
+    () => store.orchestration.markOrderFunded(orderRow().id, "ab".repeat(32)),
+    ApiError,
+  );
+  assertEquals((err as ApiError).status, 409);
+  assertEquals((err as ApiError).code, "onchain_tx_hash_conflict");
 });
 
 Deno.test("markOrderPaid: records the provider ref and receipt, conditional on paying", async () => {

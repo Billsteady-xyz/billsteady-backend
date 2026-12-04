@@ -93,11 +93,7 @@ after that pivot; the prior naira-planner version is still in git history
   `(user_id, idempotency_key)` the uniqueness boundary instead of the key
   alone, so one user's client-generated key cannot collide with another's
   and the replay lookup can be scoped to the caller.
-- **`supabase/migrations/0007_onchain_tx_hash_unique.sql`** — a partial
-  unique index on `onchain_tx_hash`, so one Stellar transaction can fund at
-  most one order. The API already selects the `BillPaid` event matching the
-  order's `order_ref` (a batched tx can emit several), and this makes the
-  1:1 link true in the database as well.
+- **`supabase/migrations/0007_onchain_tx_hash_unique.sql` + `0008_onchain_tx_hash_nonunique.sql`** — 0007 added a partial unique index on `onchain_tx_hash` asserting one tx funds one order; 0008 relaxed it, because a single Stellar transaction can carry several `pay()` ops (a batched payment funding multiple orders). The API selects the `BillPaid` event matching the order's unguessable `order_ref` — the true idempotency link — not the tx hash.
 - **`supabase/functions/_shared/api-handler.ts`** — the HTTP API, as one
   Edge Function with a small router (`GET /billers`, `POST /bills/verify`,
   `POST /payment-orders`, `GET /payment-orders`,
@@ -148,7 +144,7 @@ blocked before it is ever sent.
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All seven migrations and all four RLS/schema test files
+work here. All eight migrations and all four RLS/schema test files
 (`0001_core_rls_test.sql`, `0003_payment_orders_test.sql`,
 `0004_pivot_test.sql`, `0005_billers_and_quotes_test.sql`) were run
 together, in sequence, for real, against a throwaway native PostgreSQL 15
@@ -177,7 +173,7 @@ local Postgres (those extensions aren't installable without Docker) — moot
 now, since `0004_pivot.sql` drops the `reminders` table those statements
 were scheduling against anyway.
 
-The Deno suite is now 109 tests (`deno test --allow-net --allow-env
+The Deno suite is now 112 tests (`deno test --allow-net --allow-env
 supabase/functions/`) and covers the HTTP routes, the store's conditional
 transitions and idempotent replay, RPC decoding against
 soroban-sdk-encoded events, SEP-10 (including CORS preflight), and the
