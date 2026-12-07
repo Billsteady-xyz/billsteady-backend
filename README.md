@@ -211,6 +211,17 @@ VTpass responses are only accepted on the documented `000` business code.
 - **#6** (WhatsApp reminders) — closed: there's nothing left to remind
   about in the new flow.
 
+## Deploying
+
+See [DEPLOY.md](DEPLOY.md) for a step-by-step from zero to a live **demo**
+deployment (real on-chain testnet payments, stubbed settlement), and what
+changes for real VTpass settlement.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the security model and how to report a
+vulnerability.
+
 ## Related repos
 
 - [billsteady-web](https://github.com/Billsteady-xyz/billsteady-web) — the wallet-connect + pay-bill UI
