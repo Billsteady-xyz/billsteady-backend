@@ -173,7 +173,7 @@ local Postgres (those extensions aren't installable without Docker) — moot
 now, since `0004_pivot.sql` drops the `reminders` table those statements
 were scheduling against anyway.
 
-The Deno suite is now 112 tests (`deno test --allow-net --allow-env
+The Deno suite is now 121 tests (`deno test --allow-net --allow-env
 supabase/functions/`) and covers the HTTP routes, the store's conditional
 transitions and idempotent replay, RPC decoding against
 soroban-sdk-encoded events, SEP-10 (including CORS preflight), and the

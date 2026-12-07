@@ -55,7 +55,7 @@ This repo is one of four:
 `0007_onchain_tx_hash_unique.sql` + `0008_onchain_tx_hash_nonunique.sql`, the
 `api` Edge Function (HTTP routes + PostgREST store + Stellar RPC verifier),
 SEP-10 login wiring, VTpass bill verification and the contract event
-indexer/orchestration are written and tested (112 Deno tests). Schema + RLS
+indexer/orchestration are written and tested (121 Deno tests). Schema + RLS
 verified against a throwaway native Postgres cluster (no Docker on this
 machine): all eight migrations and four RLS/schema test files run together.
 
