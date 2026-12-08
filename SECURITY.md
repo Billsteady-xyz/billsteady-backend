@@ -28,7 +28,7 @@ file describes the security model and how to report a problem.
 
 ## Status (honest)
 
-113+ Deno tests pass against in-memory fakes; the schema and RLS were run
+121 Deno tests pass against in-memory fakes; the schema and RLS were run
 against a throwaway native Postgres cluster. Nothing has been exercised
 against a live Supabase project, and the self-issued session JWT has not
 been confirmed against a real PostgREST gateway. There is no VTpass sandbox
@@ -36,6 +36,7 @@ account yet, so settlement is not live.
 
 ## Reporting a vulnerability
 
-Please report security issues privately, not in a public issue. Email the
-maintainer directly (the address on the repo's profile). Do not disclose a
-suspected vulnerability in an issue or PR until it has been addressed.
+Please report security issues privately, not in a public issue: use GitHub's
+private vulnerability reporting (this repo's **Security** tab → **Report a
+vulnerability**). Do not disclose a suspected vulnerability in an issue or PR
+until it has been addressed.
