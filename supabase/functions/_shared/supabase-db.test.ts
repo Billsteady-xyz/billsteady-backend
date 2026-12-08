@@ -245,26 +245,6 @@ Deno.test("markOrderFunded: conditional on status=quote, and a lost race throws 
   );
 });
 
-Deno.test("markOrderFunded: a tx hash already funding another order is a clean 409, not a raw 23505", async () => {
-  const { client } = fakeClient({
-    update: () => {
-      throw new PostgrestError(
-        409,
-        { code: "23505", details: 'Key (onchain_tx_hash)=(abab...) already exists.' },
-        "duplicate key value violates unique constraint",
-      );
-    },
-  });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
-
-  const err = await assertRejects(
-    () => store.orchestration.markOrderFunded(orderRow().id, "ab".repeat(32)),
-    ApiError,
-  );
-  assertEquals((err as ApiError).status, 409);
-  assertEquals((err as ApiError).code, "onchain_tx_hash_conflict");
-});
-
 Deno.test("markOrderPaid: records the provider ref and receipt, conditional on paying", async () => {
   const { client, calls } = fakeClient({ update: () => [{ id: orderRow().id }] });
   const store = createApiStore(client, { payViaVtpass: NO_PAY });

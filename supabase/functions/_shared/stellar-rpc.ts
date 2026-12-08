@@ -131,16 +131,16 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
       throw new OnchainVerificationError("transaction result did not include a ledger", "rpc_error");
     }
 
-    // Collect every BillPaid event this transaction emitted from the router.
     // A transaction can contain many operations, so a batched pay(A) + pay(B)
-    // yields two events sharing one hash. That is out of spec: one Stellar
-    // transaction funds at most one order (0007's unique index on
-    // onchain_tx_hash enforces this at the database level), so more than one
-    // event is `ambiguous`, not "pick one and ignore the rest". Selecting one
-    // event silently would confirm order A while order B can never be funded
-    // (its markOrderFunded collides on the same tx hash), leaving B's funds
-    // at its settlement address with no settlement. Fail closed instead.
-    const matches: BillPaidEvent[] = [];
+    // emits two BillPaid events sharing one hash, one per order_ref. That is
+    // legal: the unguessable, server-generated order_ref (unique per order)
+    // is the true idempotency link, not the tx hash (0008 relaxed 0007's
+    // tx-hash uniqueness for exactly this reason). When the caller supplies
+    // the order ref it is confirming, only the event with that ref is
+    // evidence for this order; the other events in the same tx are skipped.
+    // Two events with the SAME order ref remain ambiguous - that is one
+    // payment claimed twice - and is rejected rather than settled.
+    let match: BillPaidEvent | null = null;
     let cursor: string | undefined;
     for (let page = 0; page < 10; page++) {
       const params: Record<string, unknown> = cursor
@@ -166,7 +166,15 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
           topic: (event.topic ?? []).map(decodeScVal),
           value: decodeScVal(event.value),
         });
-        if (parsed) matches.push(parsed);
+        if (!parsed) continue;
+        if (expectedOrderRefHex && orderRefToHex(parsed.orderRef) !== expectedOrderRefHex) continue;
+        if (match) {
+          throw new OnchainVerificationError(
+            "this transaction contains more than one matching BillPaid event",
+            "ambiguous_event",
+          );
+        }
+        match = parsed;
       }
 
       // A short page means there is nothing after it.
@@ -174,30 +182,13 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
       cursor = result.cursor;
     }
 
-    if (matches.length > 1) {
-      throw new OnchainVerificationError(
-        "this transaction contains more than one BillPaid event from the router",
-        "ambiguous_event",
-      );
-    }
+    if (match) return match;
 
-    const match = matches[0];
-    if (!match) {
-      throw new OnchainVerificationError(
-        expectedOrderRefHex
-          ? "no BillPaid event for this order reference was found in that transaction"
-          : "no BillPaid event from the BillPaymentRouter was found for this transaction",
-        expectedOrderRefHex ? "order_ref_not_found" : "event_not_found",
-      );
-    }
-
-    if (expectedOrderRefHex && orderRefToHex(match.orderRef) !== expectedOrderRefHex) {
-      throw new OnchainVerificationError(
-        "no BillPaid event for this order reference was found in that transaction",
-        "order_ref_not_found",
-      );
-    }
-
-    return match;
+    throw new OnchainVerificationError(
+      expectedOrderRefHex
+        ? "no BillPaid event for this order reference was found in that transaction"
+        : "no BillPaid event from the BillPaymentRouter was found for this transaction",
+      expectedOrderRefHex ? "order_ref_not_found" : "event_not_found",
+    );
   };
 }

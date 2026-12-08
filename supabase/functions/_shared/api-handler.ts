@@ -355,10 +355,9 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
         return json(serializeOrder(order), 200);
       }
 
-      // The server-generated order_ref is the idempotency link that binds an
-      // on-chain event to this specific order. One transaction funds at most
-      // one order (the unique index from 0007, and the verifier's rejection
-      // of batched transactions), so verifyOnchainPayment is asked for the
+      // The server-generated order_ref is the true idempotency link, not the
+      // tx hash: a single transaction can carry several pay() ops (a batched
+      // payment funding multiple orders), so the verifier is asked for the
       // event whose order_ref matches this order exactly.
       const event = await deps.verifyOnchainPayment(txHash, order.orderRefHex);
 

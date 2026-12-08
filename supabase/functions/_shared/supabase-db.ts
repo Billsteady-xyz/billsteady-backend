@@ -198,25 +198,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
     },
 
     async markOrderFunded(orderId: string, onchainTxHash: string) {
-      try {
-        await transitionOrder(orderId, "quote", "funded", { onchain_tx_hash: onchainTxHash });
-      } catch (err) {
-        // The only UNIQUE constraint a funded UPDATE can collide on is the
-        // partial index on onchain_tx_hash (0007): another order is already
-        // linked to this transaction. That is a genuine conflict, not a lost
-        // race, and must surface as a clean 409 rather than a 500 so the
-        // client/ops can see the order was not funded, not a server crash.
-        // The verifier already rejects batched transactions (see
-        // stellar-rpc.ts), so this is defense in depth, not the primary line.
-        if (isUniqueViolation(err)) {
-          throw new ApiError(
-            409,
-            "this transaction already funded another order",
-            "onchain_tx_hash_conflict",
-          );
-        }
-        throw err;
-      }
+      await transitionOrder(orderId, "quote", "funded", { onchain_tx_hash: onchainTxHash });
     },
 
     async markOrderPaying(orderId: string) {
