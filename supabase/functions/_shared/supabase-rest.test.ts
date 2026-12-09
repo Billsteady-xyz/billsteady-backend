@@ -116,6 +116,16 @@ Deno.test("insert adds resolution to Prefer when an upsert resolution is request
   assertEquals(headers.Prefer, "return=representation,resolution=merge-duplicates");
 });
 
+Deno.test("insert sends select= so the returned representation has the caller's column shape", async () => {
+  const { calls, fetchImpl } = fakeFetch({ status: 201, body: [{ id: "x" }] });
+  const client = createPostgrestClient({ url: "https://abcdefgh.supabase.co", serviceRoleKey: "key", fetchImpl });
+
+  await client.insert("payment_orders", { a: 1 }, { select: "id,stroops_text:stroops::text" });
+
+  const u = new URL(calls[0].url);
+  assertEquals(u.searchParams.get("select"), "id,stroops_text:stroops::text");
+});
+
 Deno.test("update issues PATCH with Prefer return=representation", async () => {
   const { calls, fetchImpl } = fakeFetch({ body: [{ id: "x", status: "paid" }] });
   const client = createPostgrestClient({

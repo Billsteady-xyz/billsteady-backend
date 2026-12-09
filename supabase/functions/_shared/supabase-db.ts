@@ -262,7 +262,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         // A plain insert, deliberately not an upsert: an idempotent replay
         // must return the *original* order (including its original rate),
         // not silently overwrite it with the caller's new terms.
-        const inserted = await client.insert<PaymentOrderDbRow>("payment_orders", row);
+        const inserted = await client.insert<PaymentOrderDbRow>("payment_orders", row, { select: ORDER_COLUMNS });
         return { order: toPaymentOrder(inserted[0]), created: true };
       } catch (err) {
         if (!isUniqueViolation(err)) throw err;
