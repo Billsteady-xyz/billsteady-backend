@@ -133,7 +133,7 @@ blocked before it is ever sent.
 
 | Method | Path | Body | Notes |
 | --- | --- | --- | --- |
-| GET | `/billers` | — | Public catalogue: `serviceId` (VTpass), `onchainBillerId` (Symbol), category, display name, customer-ref label, demo amount |
+| GET | `/billers` | — | Catalogue (needs a session, like every route): `serviceId` (VTpass), `onchainBillerId` (Symbol), category, display name, customer-ref label, demo amount |
 | POST | `/bills/verify` | `{ billerId, customerRef }` | VTpass verify; returns `customerName`, `amountKobo` (nullable when the payer chooses) |
 | POST | `/payment-orders` | `{ billerId, customerRef, amountKobo, assetCode, stellarAddress, idempotencyKey }` | Creates a quote. The server generates the rate, stroops, `orderRefHex` and expiry; replaying the key returns the same order |
 | GET | `/payment-orders` | — | The caller's 50 most recent orders |

@@ -422,3 +422,13 @@ enabled = true
 # formatted with uppercase keywords, indent 2, max width 180, trailing commas,
 # and column/key alignment. Set to "null" to emit raw, unformatted SQL.
 # format_options = "{\"keywordCase\":\"upper\",\"indent\":2,\"maxWidth\":180,\"commaStyle\":\"trailing\"}"
+
+# Both functions authenticate requests themselves, so the gateway's
+# Supabase-JWT check must be off: sep10-auth is public by design (it issues
+# the session), and api verifies BillSteady's own self-issued session JWT
+# (see _shared/supabase-jwt.ts), which the gateway would otherwise reject.
+[functions.api]
+verify_jwt = false
+
+[functions.sep10-auth]
+verify_jwt = false

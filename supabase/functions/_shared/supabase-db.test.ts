@@ -144,6 +144,20 @@ Deno.test("createOrder: sends bytea hex, stroops as text, and provider=vtpass", 
   assertEquals(row.amount_kobo, 1850000);
 });
 
+Deno.test("createOrder: asks the insert to return the same aliased columns toPaymentOrder reads", async () => {
+  // Without select=, PostgREST returns raw columns: no
+  // asset_amount_stroops_text, so BigInt(undefined) threw and every new
+  // quote 500'd on the live project (the order row was still written).
+  const { client, calls } = fakeClient({ insert: () => [orderRow()] });
+  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+
+  await store.createOrder(createInput());
+
+  const select = String(calls[0].params.select ?? "");
+  assert(select.includes("asset_amount_stroops_text:asset_amount_stroops::text"), `select was: ${select}`);
+  assert(select.split(",").includes("order_ref_hex"), `select was: ${select}`);
+});
+
 Deno.test("createOrder: a unique violation replays the original order when the terms match", async () => {
   let inserted = false;
   const { client, calls } = fakeClient({

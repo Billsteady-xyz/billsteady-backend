@@ -62,6 +62,9 @@ export interface InsertOptions {
   onConflict?: string;
   /** "merge-duplicates" or "ignore-duplicates". */
   resolution?: "merge-duplicates" | "ignore-duplicates";
+  /** PostgREST `select=` for the returned representation, e.g. aliased
+   * casts. Without it the response has the table's raw columns. */
+  select?: string;
 }
 
 export interface PostgrestClient {
@@ -127,6 +130,7 @@ export function createPostgrestClient(config: PostgrestConfig): PostgrestClient 
     insert<T>(table: string, rows: unknown, opts: InsertOptions = {}): Promise<T[]> {
       const params: QueryParams = {};
       if (opts.onConflict) params.on_conflict = opts.onConflict;
+      if (opts.select) params.select = opts.select;
       const prefer = ["return=representation"];
       if (opts.resolution) prefer.push(`resolution=${opts.resolution}`);
       return request<T>("POST", `/${table}${toQueryString(params)}`, rows, prefer.join(","));
