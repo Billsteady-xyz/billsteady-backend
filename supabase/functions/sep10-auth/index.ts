@@ -3,6 +3,7 @@
 // the primary login path (see supabase-jwt.ts's header comment for why a
 // self-issued JWT instead of a GoTrue session).
 import { Keypair } from "npm:@stellar/stellar-sdk@13";
+import { positiveIntEnv, requireEnv } from "../_shared/env.ts";
 import { buildChallenge, verifyChallenge } from "../_shared/stellar-webauth.ts";
 import { issueSessionJwt } from "../_shared/supabase-jwt.ts";
 import { createPostgrestClient } from "../_shared/supabase-rest.ts";
@@ -99,25 +100,6 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
   return json({ error: "method not allowed" }, 405);
 }
 
-function requireEnv(name: string): string {
-  const value = Deno.env.get(name);
-  if (!value) throw new Error(`missing required env var ${name}`);
-  return value;
-}
-
-/** Parse a positive-integer env var, failing fast on a value that would
- * silently produce a broken config (e.g. SESSION_JWT_TTL_SECONDS="1h"
- * yielding NaN and every issued token failing verification). */
-function positiveIntEnv(name: string, fallback: number): number {
-  const raw = Deno.env.get(name);
-  if (!raw) return fallback;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
-  }
-  return parsed;
-}
-
 // Live composition. The DB write is a single upsert on
 // users.stellar_address (see _shared/user-store.ts); it is still
 // unverified against a real Supabase/PostgREST deployment because none has
@@ -142,5 +124,3 @@ if (import.meta.main) {
 
   Deno.serve((req) => handleRequest(req, deps));
 }
-
-export { requireEnv };

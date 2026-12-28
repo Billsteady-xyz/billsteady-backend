@@ -96,11 +96,11 @@ export interface ConfirmPaymentDeps {
 
 export type ConfirmPaymentResult =
   | { outcome: "rejected"; code: PaymentRejectionCode; message: string }
-  /** Another worker moved the order first. Read it again; do not retry. */
+  /** Another worker got to the order first. Read it again; do not retry. */
   | { outcome: "raced" }
-  /** The order now has a recorded result: ok = paid, otherwise refund owed
-   * (or it had already moved past "funded"). */
-  | { outcome: "processed"; ok: boolean; reason?: string };
+  | { outcome: "settled" }
+  /** Recorded as `failed`: the user is owed a refund. */
+  | { outcome: "refund_owed"; reason: string };
 
 export async function confirmPayment(
   order: PaymentOrder,
@@ -114,7 +114,8 @@ export async function confirmPayment(
     const result = await handleConfirmedOnchainPayment(payment, payment.txHash, deps.orchestration, {
       refundReason: check.outcome === "refund" ? check.reason : undefined,
     });
-    return result.ok ? { outcome: "processed", ok: true } : { outcome: "processed", ok: false, reason: result.reason };
+    if (result.ok) return { outcome: "settled" };
+    return result.recordedFailure ? { outcome: "refund_owed", reason: result.reason } : { outcome: "raced" };
   } catch (err) {
     // The loser of a race matched no row in its conditional UPDATE and must
     // not call the biller again.

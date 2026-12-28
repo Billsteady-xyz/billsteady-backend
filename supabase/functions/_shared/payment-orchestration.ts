@@ -43,7 +43,14 @@ export interface OrchestrationDeps {
 
 export type OrchestrationResult =
   | { ok: true; orderId: string }
-  | { ok: false; reason: string; orderId?: string };
+  | {
+    ok: false;
+    reason: string;
+    orderId?: string;
+    /** true when this call moved the order to `failed` (refund owed); absent
+     * when it did nothing, e.g. the order had already been settled. */
+    recordedFailure?: true;
+  };
 
 export async function handleConfirmedOnchainPayment(
   event: BillPaidEvent,
@@ -101,7 +108,7 @@ export async function handleConfirmedOnchainPayment(
 
   if (opts.refundReason !== undefined) {
     await deps.markOrderFailed(order.id, opts.refundReason);
-    return { ok: false, reason: opts.refundReason, orderId: order.id };
+    return { ok: false, reason: opts.refundReason, orderId: order.id, recordedFailure: true };
   }
 
   let result: VtpassPayResult | { error: string };
@@ -113,12 +120,12 @@ export async function handleConfirmedOnchainPayment(
     // failure so it lands in "failed" (refund owed), same as an {error}.
     const reason = err instanceof Error ? err.message : String(err);
     await deps.markOrderFailed(order.id, reason);
-    return { ok: false, reason, orderId: order.id };
+    return { ok: false, reason, orderId: order.id, recordedFailure: true };
   }
 
   if ("error" in result) {
     await deps.markOrderFailed(order.id, result.error);
-    return { ok: false, reason: result.error, orderId: order.id };
+    return { ok: false, reason: result.error, orderId: order.id, recordedFailure: true };
   }
 
   await deps.markOrderPaid(order.id, result);

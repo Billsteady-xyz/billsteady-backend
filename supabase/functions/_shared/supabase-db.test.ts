@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { ApiError, type CreateOrderInput } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
-import { type PaymentOrderDbRow, createApiStore } from "./supabase-db.ts";
+import { createApiStore, createReconcileStore, type PaymentOrderDbRow } from "./supabase-db.ts";
 import { PostgrestError, type PostgrestClient } from "./supabase-rest.ts";
 
 interface RecordedCall {
@@ -301,4 +301,38 @@ Deno.test("payViaVtpass is the injected implementation, called with the order ro
   const row = await store.orchestration.getOrderByOrderRefHex("11".repeat(32));
   await store.orchestration.payViaVtpass(row!);
   assertEquals(paidOrderId, orderRow().id);
+});
+
+// --- createReconcileStore ---------------------------------------------------
+
+Deno.test("reconcile store: looks orders up by ref in bounded batches", async () => {
+  const { client, calls } = fakeClient({ select: () => [orderRow()] });
+  const refs = Array.from({ length: 120 }, (_, i) => i.toString(16).padStart(64, "0"));
+  const orders = await createReconcileStore(client).getOrdersByRefs(refs);
+  assertEquals(calls.length, 3);
+  assertEquals(calls[0].params.order_ref_hex, `in.(${refs.slice(0, 50).join(",")})`);
+  assertEquals(orders.length, 3);
+  assertEquals(orders[0].assetAmountStroops, 123333334n);
+});
+
+Deno.test("reconcile store: no refs means no query", async () => {
+  const { client, calls } = fakeClient();
+  assertEquals(await createReconcileStore(client).getOrdersByRefs([]), []);
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("reconcile store: funded and stuck-paying lists filter by status and age, oldest first", async () => {
+  const { client, calls } = fakeClient({
+    select: (call) =>
+      call.params.status === "eq.paying" ? [{ id: "x", updated_at: "2026-11-11T10:00:00Z", onchain_tx_hash: "h" }] : [],
+  });
+  const store = createReconcileStore(client);
+  const cutoff = new Date("2026-11-11T11:50:00.000Z");
+  await store.listFundedOrders(cutoff);
+  const stuck = await store.listStuckPaying(cutoff);
+  assertEquals(calls[0].params.status, "eq.funded");
+  assertEquals(calls[0].params.updated_at, "lt.2026-11-11T11:50:00.000Z");
+  assertEquals(calls[0].params.order, "updated_at.asc");
+  assertEquals(calls[1].params.updated_at, "lt.2026-11-11T11:50:00.000Z");
+  assertEquals(stuck, [{ id: "x", updatedAt: "2026-11-11T10:00:00Z", onchainTxHash: "h" }]);
 });

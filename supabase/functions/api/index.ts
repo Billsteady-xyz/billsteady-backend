@@ -30,6 +30,8 @@ import {
   ApiError,
   handleApiRequest,
 } from "../_shared/api-handler.ts";
+import { envFlag, positiveIntEnv, requireEnv } from "../_shared/env.ts";
+import { createSettler, expectedTokenAddress, onchainConfig } from "../_shared/payment-runtime.ts";
 import { fetchNgnRates } from "../_shared/rates.ts";
 import { createApiStore } from "../_shared/supabase-db.ts";
 import { createPostgrestClient } from "../_shared/supabase-rest.ts";
@@ -37,38 +39,6 @@ import { createOnchainVerifier, OnchainVerificationError } from "../_shared/stel
 import { createVtpassClient } from "../_shared/vtpass.ts";
 
 const DEFAULT_QUOTE_TTL_SECONDS = 600;
-const DEFAULT_STELLAR_RPC_URL = "https://soroban-testnet.stellar.org";
-
-// The Stellar Asset Contract (SAC) addresses `pay()` may move, for the two
-// supported assets. These are testnet defaults, mirroring the web app's
-// testnet defaults (src/lib/stellar.ts) - on mainnet both MUST be set via
-// env, exactly as the web requires VITE_ROUTER_CONTRACT_ID/VITE_USDC_ISSUER.
-// Confirmed against Circle's published Stellar testnet USDC issuer and the
-// native SAC address, not guessed.
-const XLM_NATIVE_TESTNET = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
-const USDC_TESTNET_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
-
-function requireEnv(name: string): string {
-  const value = Deno.env.get(name);
-  if (!value) throw new Error(`missing required env var ${name}`);
-  return value;
-}
-
-function envFlag(name: string): boolean {
-  const value = Deno.env.get(name);
-  return value === "true" || value === "1";
-}
-
-function positiveIntEnv(name: string, fallback: number): number {
-  const raw = Deno.env.get(name);
-  if (!raw) return fallback;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error(`${name} must be a positive integer, got ${JSON.stringify(raw)}`);
-  }
-  return parsed;
-}
-
 export function buildDeps(): ApiDeps {
   const demoMode = envFlag("BILLSTEADY_DEMO_MODE");
 
@@ -85,25 +55,9 @@ export function buildDeps(): ApiDeps {
       secretKey: requireEnv("VTPASS_SECRET_KEY"),
     });
 
-  const verifyOnchain = createOnchainVerifier({
-    rpcUrl: Deno.env.get("STELLAR_RPC_URL") ?? DEFAULT_STELLAR_RPC_URL,
-    routerContractId: requireEnv("ROUTER_CONTRACT_ID"),
-  });
+  const verifyOnchain = createOnchainVerifier(onchainConfig());
 
-  const store = createApiStore(client, {
-    payViaVtpass() {
-      if (demoMode) {
-        return Promise.resolve({ providerRef: `demo-${crypto.randomUUID()}`, receipt: { mode: "demo" } });
-      }
-      // Honest, recorded failure - see the header comment. The order is
-      // already `funded` by the time this is called, so it lands in
-      // `failed` (refund owed), not `paid`.
-      return Promise.resolve({
-        error:
-          "VTpass payment settlement is not implemented yet: no sandbox account, and /pay needs a payer phone this order does not carry",
-      });
-    },
-  });
+  const store = createApiStore(client, { payViaVtpass: createSettler(demoMode) });
 
   async function verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification> {
     if (!vtpass) {
@@ -132,10 +86,7 @@ export function buildDeps(): ApiDeps {
     generateOrderRef: () => crypto.getRandomValues(new Uint8Array(32)),
     verifyBillerCustomer,
     getRates: () => fetchNgnRates(),
-    expectedTokenAddress: (assetCode) =>
-      assetCode === "XLM"
-        ? (Deno.env.get("XLM_TOKEN_ADDRESS") ?? XLM_NATIVE_TESTNET)
-        : (Deno.env.get("USDC_TOKEN_ADDRESS") ?? USDC_TESTNET_SAC),
+    expectedTokenAddress,
     async verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string) {
       try {
         return await verifyOnchain(txHash, expectedOrderRefHex);

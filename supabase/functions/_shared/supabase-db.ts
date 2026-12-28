@@ -29,6 +29,7 @@ import {
 } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
 import type { OrchestrationDeps, PaymentOrderRow, VtpassPayResult } from "./payment-orchestration.ts";
+import type { ReconcileDeps } from "./reconcile.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
 import { type PostgrestClient, isUniqueViolation } from "./supabase-rest.ts";
 
@@ -304,6 +305,53 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
     },
 
     orchestration,
+  };
+}
+
+/** order_ref filters are 65 characters each and travel in the URL. */
+const REF_BATCH = 50;
+const RECONCILE_LIST_LIMIT = 500;
+
+export function createReconcileStore(
+  client: PostgrestClient,
+): Pick<ReconcileDeps, "getOrdersByRefs" | "listFundedOrders" | "listStuckPaying"> {
+  return {
+    async getOrdersByRefs(refs) {
+      const orders: PaymentOrder[] = [];
+      for (let i = 0; i < refs.length; i += REF_BATCH) {
+        const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
+          select: ORDER_COLUMNS,
+          order_ref_hex: `in.(${refs.slice(i, i + REF_BATCH).join(",")})`,
+        });
+        orders.push(...rows.map(toPaymentOrder));
+      }
+      return orders;
+    },
+
+    async listFundedOrders(updatedBefore) {
+      const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
+        select: ORDER_COLUMNS,
+        status: "eq.funded",
+        updated_at: `lt.${updatedBefore.toISOString()}`,
+        order: "updated_at.asc",
+        limit: RECONCILE_LIST_LIMIT,
+      });
+      return rows.map(toPaymentOrder);
+    },
+
+    async listStuckPaying(updatedBefore) {
+      const rows = await client.select<{ id: string; updated_at: string; onchain_tx_hash: string | null }>(
+        "payment_orders",
+        {
+          select: "id,updated_at,onchain_tx_hash",
+          status: "eq.paying",
+          updated_at: `lt.${updatedBefore.toISOString()}`,
+          order: "updated_at.asc",
+          limit: RECONCILE_LIST_LIMIT,
+        },
+      );
+      return rows.map((r) => ({ id: r.id, updatedAt: r.updated_at, onchainTxHash: r.onchain_tx_hash }));
+    },
   };
 }
 
