@@ -89,6 +89,20 @@ begin
   end if;
 end $$;
 
+-- service_role holds exactly what the migration grants, so passing above
+-- proves those grants suffice without the stub's (or a project's) defaults.
+do $$
+declare
+  got text;
+begin
+  select string_agg(privilege_type, ',' order by privilege_type) into got
+  from information_schema.role_table_grants
+  where table_schema = 'public' and table_name = 'rate_limits' and grantee = 'service_role';
+  if got is distinct from 'DELETE,INSERT,SELECT,UPDATE' then
+    raise exception 'service_role privileges on rate_limits are %, expected DELETE,INSERT,SELECT,UPDATE', got;
+  end if;
+end $$;
+
 rollback;
 
 \echo '0009 RATE LIMIT ASSERTIONS PASSED'

@@ -17,8 +17,12 @@ create table public.sep10_used_challenges (
 create index sep10_used_challenges_used_at_idx on public.sep10_used_challenges (used_at);
 
 alter table public.sep10_used_challenges enable row level security;
-revoke all on public.sep10_used_challenges from public, anon, authenticated;
-grant select, insert, delete on public.sep10_used_challenges to service_role;
+-- service_role is revoked too, then given exactly what the function uses:
+-- the grant below is then what makes it work, not whatever default
+-- privileges a project happens to have.
+revoke all on public.sep10_used_challenges from public, anon, authenticated, service_role;
+-- update: SELECT ... FOR UPDATE in the cleanup below needs it.
+grant select, insert, update, delete on public.sep10_used_challenges to service_role;
 
 -- true the first time a hash is seen, false every time after.
 create function public.consume_sep10_challenge(p_hash text)
@@ -50,5 +54,5 @@ begin
 end;
 $$;
 
-revoke execute on function public.consume_sep10_challenge(text) from public, anon, authenticated;
+revoke execute on function public.consume_sep10_challenge(text) from public, anon, authenticated, service_role;
 grant execute on function public.consume_sep10_challenge(text) to service_role;

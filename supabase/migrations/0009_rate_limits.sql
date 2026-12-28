@@ -21,7 +21,10 @@ create index rate_limits_expires_at_idx on public.rate_limits (expires_at);
 
 -- RLS on with no policies: no client role can see or change a counter.
 alter table public.rate_limits enable row level security;
-revoke all on public.rate_limits from public, anon, authenticated;
+-- service_role is revoked too, then given exactly what the function uses:
+-- the grant below is then what makes it work, not whatever default
+-- privileges a project happens to have.
+revoke all on public.rate_limits from public, anon, authenticated, service_role;
 grant select, insert, update, delete on public.rate_limits to service_role;
 
 -- Counts one hit and says whether it is within the limit. Runs with the
@@ -85,5 +88,5 @@ $$;
 -- Supabase grants EXECUTE on new functions to anon and authenticated by
 -- name, so revoking from PUBLIC alone would leave this callable through the
 -- Data API, where anyone could burn another user's allowance.
-revoke execute on function public.consume_rate_limit(text, integer, integer) from public, anon, authenticated;
+revoke execute on function public.consume_rate_limit(text, integer, integer) from public, anon, authenticated, service_role;
 grant execute on function public.consume_rate_limit(text, integer, integer) to service_role;
