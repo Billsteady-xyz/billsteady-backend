@@ -2,7 +2,7 @@
 // by a user. All the logic is in _shared/reconcile.ts; this file is the
 // secret check and the wiring.
 import { envFlag, positiveIntEnv, requireEnv } from "../_shared/env.ts";
-import { createSettler, expectedTokenAddress, onchainConfig } from "../_shared/payment-runtime.ts";
+import { createSettler, loadTokenAddresses, onchainConfig } from "../_shared/payment-runtime.ts";
 import { reconcilePayments, type ReconcileSummary } from "../_shared/reconcile.ts";
 import { createBillPaidScanner, createOnchainVerifier } from "../_shared/stellar-rpc.ts";
 import { createApiStore, createReconcileStore } from "../_shared/supabase-db.ts";
@@ -10,8 +10,9 @@ import { createPostgrestClient } from "../_shared/supabase-rest.ts";
 
 /** Anything shorter is a placeholder, not a secret: treat it as unset. */
 const MIN_SECRET_LENGTH = 32;
-/** Only for a first run, or after reconcile_state is cleared: about a day at
- * 5 seconds a ledger. After that each run continues where the last ended. */
+/** Only for a first run, or after reconcile_state is cleared: about seven
+ * days at 5 seconds a ledger, which is all the testnet RPC keeps. Shorter
+ * history is clamped. After that each run continues where the last ended. */
 const DEFAULT_LOOKBACK_LEDGERS = 17_280;
 /** Supabase stops a free-tier function at 150 seconds. */
 const TIME_BUDGET_MS = 90_000;
@@ -70,6 +71,7 @@ function buildRun(): () => Promise<ReconcileSummary> {
     payViaVtpass: createSettler(envFlag("BILLSTEADY_DEMO_MODE")),
   });
   const chain = onchainConfig();
+  const expectedTokenAddress = loadTokenAddresses();
   const lookbackLedgers = positiveIntEnv("RECONCILE_LOOKBACK_LEDGERS", DEFAULT_LOOKBACK_LEDGERS);
 
   return () =>

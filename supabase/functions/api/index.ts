@@ -33,7 +33,7 @@ import {
   handleApiRequest,
 } from "../_shared/api-handler.ts";
 import { envFlag, positiveIntEnv, requireEnv } from "../_shared/env.ts";
-import { createSettler, expectedTokenAddress, onchainConfig } from "../_shared/payment-runtime.ts";
+import { createSettler, loadTokenAddresses, onchainConfig } from "../_shared/payment-runtime.ts";
 import { fetchNgnRates } from "../_shared/rates.ts";
 import { createRateLimiter } from "../_shared/rate-limit.ts";
 import { createApiStore } from "../_shared/supabase-db.ts";
@@ -73,6 +73,7 @@ export function buildDeps(): ApiDeps {
       secretKey: requireEnv("VTPASS_SECRET_KEY"),
     });
 
+  const expectedTokenAddress = loadTokenAddresses();
   const verifyOnchain = createOnchainVerifier(onchainConfig());
 
   const store = createApiStore(client, { payViaVtpass: createSettler(demoMode) });

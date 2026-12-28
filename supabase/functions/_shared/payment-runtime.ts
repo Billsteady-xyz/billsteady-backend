@@ -9,17 +9,35 @@ const DEFAULT_STELLAR_RPC_URL = "https://soroban-testnet.stellar.org";
 
 // The Stellar Asset Contract (SAC) addresses `pay()` may move, for the two
 // supported assets. These are testnet defaults, mirroring the web app's
-// testnet defaults (src/lib/stellar.ts) - on mainnet both MUST be set via
-// env, exactly as the web requires VITE_ROUTER_CONTRACT_ID/VITE_USDC_ISSUER.
+// testnet defaults (src/lib/stellar.ts) - off testnet both MUST be set via
+// env (loadTokenAddresses refuses to start otherwise), exactly as the web requires VITE_ROUTER_CONTRACT_ID/VITE_USDC_ISSUER.
 // Confirmed against Circle's published Stellar testnet USDC issuer and the
 // native SAC address, not guessed.
 const XLM_NATIVE_TESTNET = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 const USDC_TESTNET_SAC = "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA";
 
-export function expectedTokenAddress(assetCode: AssetCode): string {
-  return assetCode === "XLM"
-    ? (Deno.env.get("XLM_TOKEN_ADDRESS") ?? XLM_NATIVE_TESTNET)
-    : (Deno.env.get("USDC_TOKEN_ADDRESS") ?? USDC_TESTNET_SAC);
+const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
+
+/**
+ * Call once at boot. Off testnet the defaults above are wrong: every real
+ * payment would look like it was made in the wrong asset, so a missing
+ * address must stop the function from starting.
+ */
+export function loadTokenAddresses(
+  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+): (assetCode: AssetCode) => string {
+  const testnet = (env("SEP10_NETWORK_PASSPHRASE") || TESTNET_PASSPHRASE) === TESTNET_PASSPHRASE &&
+    (env("STELLAR_RPC_URL") || DEFAULT_STELLAR_RPC_URL).includes("testnet");
+  const address = (name: string, testnetDefault: string): string => {
+    const value = env(name) || (testnet ? testnetDefault : "");
+    if (!value) throw new Error(`${name} must be set explicitly when the network or RPC is not testnet`);
+    return value;
+  };
+  const addresses: Record<AssetCode, string> = {
+    XLM: address("XLM_TOKEN_ADDRESS", XLM_NATIVE_TESTNET),
+    USDC: address("USDC_TOKEN_ADDRESS", USDC_TESTNET_SAC),
+  };
+  return (assetCode) => addresses[assetCode];
 }
 
 export function onchainConfig(): { rpcUrl: string; routerContractId: string } {
