@@ -432,7 +432,7 @@ Deno.test("scan: a cursor older than the RPC's history restarts at the oldest le
   const [page] = await pages();
   const start = requests[0].startLedger!;
   assert(start > TIP - 100);
-  assertEquals(page.missedLedgers, { from: TIP - 499, to: start - 1 });
+  assertEquals(page.missedLedgers, { from: TIP - 500, to: start - 1 });
 });
 
 Deno.test("scan: an unreadable cursor, or one from a longer chain (testnet reset), falls back to the lookback", async () => {
@@ -464,7 +464,7 @@ Deno.test("scan: malformed bill_paid events are counted and skipped; other event
       { ...good, topic: undefined, value: undefined },
       { ...good, contractId: "COTHER" },
       { ...good, inSuccessfulContractCall: false },
-      { ...good, ledgerClosedAt: undefined, txHash: "ef".repeat(32) },
+      { ...billPaidEvent({ txHash: "ef".repeat(32), ledger: 5676910 }), value: "not-xdr" },
       null,
       good,
     ],
@@ -472,7 +472,12 @@ Deno.test("scan: malformed bill_paid events are counted and skipped; other event
   }]);
   const [page] = await pages();
   assertEquals(page.payments.length, 1);
-  assertEquals(page.malformedTxHashes, ["cd".repeat(32), "ef".repeat(32)]);
+  assertEquals(page.malformed, {
+    fromLedger: 5676906,
+    toLedger: 5676910,
+    count: 2,
+    txHashes: ["cd".repeat(32), "ef".repeat(32)],
+  });
 });
 
 Deno.test("scan: a cursor that stops moving is an error, not an endless loop", async () => {
@@ -501,4 +506,12 @@ Deno.test("scan: an event the RPC sends twice is one payment, not two", async ()
     { events: [event], cursor: cursorAt(TIP) },
   ]);
   assertEquals(paymentsOf(await pages()).length, 1);
+});
+
+Deno.test("scan: a readable payment without its close time or tx hash is an RPC fault to retry, not malformed", async () => {
+  for (const missing of [{ ledgerClosedAt: undefined }, { txHash: undefined }]) {
+    const { pages } = scannerWith([{ events: [{ ...billPaidEvent(), ...missing }], cursor: cursorAt(TIP) }]);
+    const err = await assertRejects(pages, OnchainVerificationError);
+    assertEquals((err as OnchainVerificationError).code, "rpc_error");
+  }
 });

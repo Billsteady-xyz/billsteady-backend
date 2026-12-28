@@ -3,7 +3,7 @@ import type { PaymentOrder } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
 import { LATE_PAYMENT_REASON } from "./payment-check.ts";
-import { type PaymentFinding, reconcilePayments, type ReconcileDeps } from "./reconcile.ts";
+import { type PaymentFinding, reconcilePayments, type ReconcileDeps, type ScanGap } from "./reconcile.ts";
 import { type BillPaidPage, OnchainVerificationError } from "./stellar-rpc.ts";
 
 const PAYER = "GPAYER";
@@ -59,6 +59,7 @@ interface World {
 function world(w: World) {
   const billerCalls: string[] = [];
   const findings = new Map<string, PaymentFinding>();
+  const gaps: ScanGap[] = [];
   const cursor = { saved: null as string | null, loads: 0 };
   const find = (id: string) => w.orders.find((o) => o.id === id)!;
   // Mirrors the real store: a conditional UPDATE that loses throws.
@@ -88,7 +89,7 @@ function world(w: World) {
         if (page instanceof Error) throw page;
         yield {
           payments: [],
-          malformedTxHashes: [],
+          malformed: null,
           resumeCursor: `p${i + 1}`,
           fromLedger: 1,
           tip: 2,
@@ -102,12 +103,18 @@ function world(w: World) {
       Promise.resolve(w.orders.filter((o) => refs.includes(o.orderRefHex)).map((o) => ({ ...o }))),
     listFundedOrders: () => Promise.resolve(w.orders.filter((o) => o.status === "funded").map((o) => ({ ...o }))),
     recordFinding: (f) => {
-      const key = `${f.orderId}/${f.txHash}/${f.kind}`;
+      const key = `${f.orderId}/${f.txHash}/${f.kind}/${f.token}`;
       if (!findings.has(key)) findings.set(key, f);
       return Promise.resolve();
     },
+    hasFinding: (orderId, hash) =>
+      Promise.resolve([...findings.values()].some((f) => f.orderId === orderId && f.txHash === hash)),
+    recordScanGap: (g) => {
+      gaps.push(g);
+      return Promise.resolve();
+    },
     countOpenIssues: () =>
-      Promise.resolve(findings.size + w.orders.filter((o) => o.status === "failed").length + (w.stuck?.length ?? 0)),
+      Promise.resolve(gaps.length + findings.size + w.orders.filter((o) => o.status === "failed").length + (w.stuck?.length ?? 0)),
     listStuckPaying: () => Promise.resolve(w.stuck ?? []),
     verifyOnchainPayment: (hash) => {
       const hit = w.onRpc?.get(hash);
@@ -129,7 +136,7 @@ function world(w: World) {
       markOrderFailed: (id, reason) => move(id, "paying", "failed", { failureReason: reason }),
     },
   };
-  return { deps, billerCalls, find, findings, cursor };
+  return { deps, billerCalls, find, findings, cursor, gaps };
 }
 
 Deno.test("reconcile: a paid quote nobody confirmed is settled, with its tx hash recorded", async () => {
@@ -453,6 +460,7 @@ Deno.test("reconcile: ledgers lost to RPC retention are an error, and do not sto
   assertEquals(summary.status, "incomplete");
   assert(summary.errors[0].includes("10") && summary.errors[0].includes("20"));
   assertEquals(w.cursor.saved, "p1");
+  assertEquals(w.gaps, [{ kind: "missed_ledgers", fromLedger: 10, toLedger: 20, eventCount: null, txHashes: [] }]);
 });
 
 Deno.test("reconcile: funded orders are resumed even when the scan would use the whole budget", async () => {
@@ -469,4 +477,76 @@ Deno.test("reconcile: funded orders are resumed even when the scan would use the
   };
   await reconcilePayments(w.deps);
   assertEquals(w.find("order-1").status, "paid");
+});
+
+Deno.test("reconcile: a payment with a finding is never settled later, open or resolved", async () => {
+  // e.g. a wrong token address in the config, corrected between two runs.
+  // The operator may already have refunded it.
+  const w = world({ orders: [order(1)], payments: [paid(1)] });
+  const good = w.deps.expectedTokenAddress;
+  w.deps.expectedTokenAddress = () => "CWRONG";
+  await reconcilePayments(w.deps);
+  assertEquals([...w.findings.values()].map((f) => f.kind), ["rejected_payment"]);
+
+  w.deps.expectedTokenAddress = good;
+  w.cursor.saved = null;
+  const second = await reconcilePayments(w.deps);
+  assertEquals([w.find("order-1").status, w.billerCalls.length, second.settled], ["quote", 0, 0]);
+  assertEquals(w.cursor.saved, "p1");
+
+  // Another, clean payment for the same order still goes through.
+  const other = world({ orders: [order(1)], payments: [paid(1, 2)] });
+  other.deps.hasFinding = (_id, hash) => Promise.resolve(hash === tx(1));
+  await reconcilePayments(other.deps);
+  assertEquals(other.find("order-1").status, "paid");
+});
+
+Deno.test("reconcile: a funded order whose payment has a finding is held and reported on every run", async () => {
+  const w = world({
+    orders: [order(1, { status: "funded", onchainTxHash: tx(1) })],
+    onRpc: new Map([[tx(1), paid(1)]]),
+  });
+  w.deps.hasFinding = () => Promise.resolve(true);
+  const summary = await reconcilePayments(w.deps);
+  assertEquals([w.find("order-1").status, w.billerCalls.length, summary.status], ["funded", 0, "needs_person"]);
+  assertEquals(summary.needsOperator.map((i) => i.kind), ["held_payment"]);
+});
+
+Deno.test("reconcile: unreadable events are recorded once per page, and do not hold the position", async () => {
+  const malformed = { fromLedger: 5, toLedger: 7, count: 40, txHashes: ["x"] };
+  const w = world({ orders: [], pages: [{ malformed }, {}] });
+  const summary = await reconcilePayments(w.deps);
+  assertEquals(w.gaps, [{ kind: "malformed_events", fromLedger: 5, toLedger: 7, eventCount: 40, txHashes: ["x"] }]);
+  assertEquals([w.cursor.saved, summary.scan.malformed, summary.status], ["p2", 40, "needs_person"]);
+});
+
+Deno.test("reconcile: the position never passes a gap that could not be recorded", async () => {
+  for (const page of [
+    { missedLedgers: { from: 1, to: 2 } },
+    { malformed: { fromLedger: 5, toLedger: 7, count: 1, txHashes: [] } },
+  ]) {
+    const w = world({ orders: [order(1)], pages: [{ ...page, payments: [paid(1)] }] });
+    w.deps.recordScanGap = () => Promise.reject(new Error("db down"));
+    assertEquals((await reconcilePayments(w.deps)).status, "incomplete");
+    assertEquals(w.cursor.saved, null);
+    assertEquals(w.find("order-1").status, "paid", "the rest of the page is still handled");
+  }
+});
+
+Deno.test("reconcile: a stranger first in the same transaction does not hide the owner's payment", async () => {
+  const stranger = paid(1, 1, { payer: "GSTRANGER", amountStroops: 1n });
+  const w = world({ orders: [order(1)], payments: [stranger, paid(1, 1)] });
+  await reconcilePayments(w.deps);
+  assertEquals([...w.findings.values()].map((f) => [f.kind, f.payer, f.amountStroops]), [
+    ["ambiguous_payment", PAYER, 100n],
+  ]);
+});
+
+Deno.test("reconcile: amounts in different tokens are recorded separately, never added up", async () => {
+  const w = world({
+    orders: [order(1)],
+    payments: [paid(1, 1), paid(1, 1, { token: "CUSDC", amountStroops: 5n }), paid(1, 1)],
+  });
+  await reconcilePayments(w.deps);
+  assertEquals([...w.findings.values()].map((f) => [f.token, f.amountStroops]), [["CXLM", 200n], ["CUSDC", 5n]]);
 });

@@ -26,7 +26,7 @@ begin
     insert into public.payment_findings (order_id, tx_hash, kind, payer, token, amount_stroops, reason)
     values ('00000001-0000-4000-8000-000000000000', repeat('ab', 32), 'rejected_payment', 'GUSER', 'CXLM',
       170141183460469231731687303715884105727, 'underpaid')
-    on conflict (order_id, tx_hash, kind) do nothing;
+    on conflict (order_id, tx_hash, kind, token) do nothing;
   end loop;
   select count(*) into n from public.payment_findings;
   if n <> 1 then raise exception 'recording the same finding twice must keep one row, saw %', n; end if;
@@ -59,6 +59,31 @@ begin
 end $$;
 reset role;
 
+-- --- scan_gaps: same rules -------------------------------------------------
+set role service_role;
+do $$
+begin
+  for i in 1..2 loop
+    insert into public.scan_gaps (router_contract_id, kind, from_ledger, to_ledger, event_count, tx_hashes)
+    values ('CR', 'malformed_events', 5, 7, 40, '{aa,bb}'), ('CR', 'missed_ledgers', 1, 4, null, '{}')
+    on conflict (router_contract_id, kind, from_ledger, to_ledger) do nothing;
+  end loop;
+  if public.count_open_payment_issues() <> 4 then
+    raise exception 'two scan gaps must add two open issues, saw %', public.count_open_payment_issues();
+  end if;
+  if not exists (
+    select 1 from public.open_payment_issues
+    where kind = 'malformed_events' and order_id is null and reason = 'ledgers 5-7, 40 event(s): aa bb'
+  ) then raise exception 'a scan gap must say where to look'; end if;
+  begin
+    update public.scan_gaps set resolved_at = now();
+    raise exception 'service_role must not be able to change a scan gap';
+  exception when insufficient_privilege then null;
+  end;
+end $$;
+reset role;
+update public.scan_gaps set resolved_at = now();
+
 -- An operator resolves it; reconcile seeing the payment again changes nothing.
 update public.payment_findings set resolved_at = now();
 set role service_role;
@@ -66,7 +91,7 @@ do $$
 begin
   insert into public.payment_findings (order_id, tx_hash, kind, payer, token, amount_stroops, reason)
   values ('00000001-0000-4000-8000-000000000000', repeat('ab', 32), 'rejected_payment', 'GUSER', 'CXLM', 1, 'underpaid')
-  on conflict (order_id, tx_hash, kind) do nothing;
+  on conflict (order_id, tx_hash, kind, token) do nothing;
   if (select resolved_at from public.payment_findings) is null then
     raise exception 'recording a finding again must not reopen it';
   end if;
@@ -99,6 +124,7 @@ begin
   foreach who in array array['anon', 'authenticated'] loop
     foreach what in array array[
       'select 1 from public.payment_findings',
+      'select 1 from public.scan_gaps',
       'select 1 from public.open_payment_issues',
       'select public.count_open_payment_issues()'
     ] loop
@@ -112,8 +138,11 @@ begin
     end loop;
   end loop;
 
-  if not (select relrowsecurity from pg_class where oid = 'public.payment_findings'::regclass) then
-    raise exception 'payment_findings must have RLS enabled';
+  if exists (
+    select 1 from pg_class
+    where oid in ('public.payment_findings'::regclass, 'public.scan_gaps'::regclass) and not relrowsecurity
+  ) then
+    raise exception 'payment_findings and scan_gaps must have RLS enabled';
   end if;
   if (
     select string_agg(privilege_type, ',' order by privilege_type)

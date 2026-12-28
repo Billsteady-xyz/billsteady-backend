@@ -92,12 +92,17 @@ export function checkPaymentForOrder(
 export interface ConfirmPaymentDeps {
   expectedTokenAddress(assetCode: PaymentOrder["assetCode"]): string;
   orchestration: OrchestrationDeps;
+  /** Is there any finding, open or resolved, for this order and tx? */
+  hasFinding(orderId: string, txHash: string): Promise<boolean>;
 }
 
 export type ConfirmPaymentResult =
   | { outcome: "rejected"; code: PaymentRejectionCode; message: string }
   /** Another worker got to the order first. Read it again; do not retry. */
   | { outcome: "raced" }
+  /** This payment was once put aside for a person, who may already have
+   * refunded it. Nothing was changed. */
+  | { outcome: "held" }
   | { outcome: "settled" }
   /** Recorded as `failed`: the user is owed a refund. */
   | { outcome: "refund_owed"; reason: string };
@@ -109,6 +114,11 @@ export async function confirmPayment(
 ): Promise<ConfirmPaymentResult> {
   const check = checkPaymentForOrder(order, payment, deps.expectedTokenAddress(order.assetCode));
   if (check.outcome === "reject") return { outcome: "rejected", code: check.code, message: check.message };
+
+  // The answer to checkPaymentForOrder can change (a corrected token address,
+  // say), but a refund cannot be taken back. Once a payment has a finding,
+  // only an operator deleting that finding lets it through.
+  if (await deps.hasFinding(order.id, payment.txHash)) return { outcome: "held" };
 
   try {
     const result = await handleConfirmedOnchainPayment(payment, payment.txHash, deps.orchestration, {

@@ -13,7 +13,7 @@ const MIN_SECRET_LENGTH = 32;
 /** Only for a first run, or after reconcile_state is cleared: about seven
  * days at 5 seconds a ledger, which is all the testnet RPC keeps. Shorter
  * history is clamped. After that each run continues where the last ended. */
-const DEFAULT_LOOKBACK_LEDGERS = 17_280;
+const DEFAULT_LOOKBACK_LEDGERS = 120_960;
 /** Supabase stops a free-tier function at 150 seconds. */
 const TIME_BUDGET_MS = 90_000;
 
@@ -67,7 +67,7 @@ function buildRun(): () => Promise<ReconcileSummary> {
     url: requireEnv("SUPABASE_URL"),
     serviceRoleKey: requireEnv("SUPABASE_SERVICE_ROLE_KEY"),
   });
-  const { orchestration } = createApiStore(client, {
+  const { orchestration, hasFinding } = createApiStore(client, {
     payViaVtpass: createSettler(envFlag("BILLSTEADY_DEMO_MODE")),
   });
   const chain = onchainConfig();
@@ -78,6 +78,7 @@ function buildRun(): () => Promise<ReconcileSummary> {
     reconcilePayments({
       ...createReconcileStore(client, chain.routerContractId),
       orchestration,
+      hasFinding,
       expectedTokenAddress,
       now: () => new Date(),
       timeBudgetMs: TIME_BUDGET_MS,

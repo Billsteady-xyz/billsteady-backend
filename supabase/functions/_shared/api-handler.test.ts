@@ -120,6 +120,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
         ? { allowed: true, retryAfterSeconds: 0 }
         : { allowed: false, retryAfterSeconds: 37 };
     },
+    hasFinding: () => Promise.resolve(false),
     listBillers: async () => billers,
     getBillerByServiceId: async (id) => billers.find((b) => b.serviceId === id) ?? null,
     verifyBillerCustomer: opts.verify ??
@@ -942,5 +943,23 @@ Deno.test("POST /:id/onchain-confirmed: a late payment B cannot fail an order ti
   assertEquals(res.status, 200);
   const updated = await res.json();
   assertEquals([updated.status, updated.onchainTxHash], ["funded", a]);
+  assertEquals(state.calls, []);
+});
+
+Deno.test("POST /:id/onchain-confirmed: a payment under review is a clear 409, never settled", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "d1".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+  deps.hasFinding = (id, hash) => Promise.resolve(id === order.id && hash === txHash);
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 409);
+  const body = await res.json();
+  assertEquals(body.code, "payment_under_review");
+  assert(body.error.includes("do not pay again"));
   assertEquals(state.calls, []);
 });

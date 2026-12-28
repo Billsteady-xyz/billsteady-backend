@@ -354,7 +354,7 @@ Deno.test("reconcile store: a finding is inserted once and never overwrites the 
     reason: "r",
   });
   assertEquals(calls[0].table, "payment_findings");
-  assertEquals(calls[0].params.onConflict, "order_id,tx_hash,kind");
+  assertEquals(calls[0].params.onConflict, "order_id,tx_hash,kind,token");
   assertEquals(calls[0].params.resolution, "ignore-duplicates");
   assertEquals(calls[0].body, {
     kind: "duplicate_payment",
@@ -380,4 +380,34 @@ Deno.test("reconcile store: the cursor is one row per router", async () => {
   assertEquals([body.router_contract_id, body.cursor], ["CROUTER", "c2"]);
   assert(Number.isFinite(Date.parse(String(body.updated_at))));
   assertEquals(await createReconcileStore(fakeClient().client, "CROUTER").loadCursor(), null);
+});
+
+Deno.test("store: hasFinding looks at every finding for that payment, resolved or not", async () => {
+  const { client, calls } = fakeClient({ select: () => [{ id: 1 }] });
+  assertEquals(await createApiStore(client, { payViaVtpass: NO_PAY }).hasFinding("o", "h"), true);
+  assertEquals(calls[0].table, "payment_findings");
+  assertEquals(calls[0].params, { select: "id", order_id: "eq.o", tx_hash: "eq.h", limit: 1 });
+  assertEquals(await createApiStore(fakeClient().client, { payViaVtpass: NO_PAY }).hasFinding("o", "h"), false);
+});
+
+Deno.test("reconcile store: a scan gap is inserted once per router and range", async () => {
+  const { client, calls } = fakeClient();
+  await createReconcileStore(client, "CROUTER").recordScanGap({
+    kind: "malformed_events",
+    fromLedger: 5,
+    toLedger: 7,
+    eventCount: 2,
+    txHashes: ["ab"],
+  });
+  assertEquals(calls[0].table, "scan_gaps");
+  assertEquals(calls[0].params.onConflict, "router_contract_id,kind,from_ledger,to_ledger");
+  assertEquals(calls[0].params.resolution, "ignore-duplicates");
+  assertEquals(calls[0].body, {
+    router_contract_id: "CROUTER",
+    kind: "malformed_events",
+    from_ledger: 5,
+    to_ledger: 7,
+    event_count: 2,
+    tx_hashes: ["ab"],
+  });
 });

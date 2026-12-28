@@ -244,8 +244,9 @@ export interface BillPaidPage {
   /** In ledger order, oldest first. All of one transaction's payments are on
    * the same page. */
   payments: OnchainPayment[];
-  /** bill_paid events this code could not read. Money may have moved. */
-  malformedTxHashes: string[];
+  /** bill_paid events this code could not read: how many, which ledgers they
+   * span, and a few to look at. Money may have moved. */
+  malformed: { fromLedger: number; toLedger: number; count: number; txHashes: string[] } | null;
   /** Pass this to a later scan to continue after this page. */
   resumeCursor: string | null;
   fromLedger: number;
@@ -299,7 +300,7 @@ export function createBillPaidScanner(
       if (savedLedger >= tip) {
         yield {
           payments: [],
-          malformedTxHashes: [],
+          malformed: null,
           resumeCursor: savedCursor,
           fromLedger: savedLedger,
           tip,
@@ -310,7 +311,8 @@ export function createBillPaidScanner(
       }
       if (savedLedger < oldest) {
         fromLedger = Math.min(tip, oldest + RETENTION_MARGIN);
-        missedLedgers = { from: savedLedger + 1, to: fromLedger - 1 };
+        // From the saved ledger itself: a cursor can stop part way through it.
+        missedLedgers = { from: savedLedger, to: fromLedger - 1 };
       } else {
         cursor = savedCursor;
         fromLedger = savedLedger;
@@ -352,7 +354,7 @@ export function createBillPaidScanner(
 
       const page: BillPaidPage = {
         payments: [],
-        malformedTxHashes: [],
+        malformed: null,
         resumeCursor: next,
         fromLedger,
         tip,
@@ -370,10 +372,19 @@ export function createBillPaidScanner(
         }
         const parsed = decodeBillPaid(event, config.routerContractId);
         const ledgerClosedAt = closeTime(event);
-        if (parsed && ledgerClosedAt && event.txHash) {
+        if (parsed) {
+          // A payment we can read, minus what the RPC should have said about
+          // it. That is the RPC's fault: stop here and try again later.
+          if (!ledgerClosedAt || !event.txHash) {
+            throw new OnchainVerificationError("Stellar RPC left out a payment's close time or tx hash", "rpc_error");
+          }
           page.payments.push({ ...parsed, txHash: event.txHash.toLowerCase(), ledgerClosedAt });
         } else if (decodeScVal(event.topic?.[0]) === "bill_paid") {
-          page.malformedTxHashes.push(event.txHash ?? "unknown");
+          const ledger = event.ledger ?? fromLedger;
+          page.malformed ??= { fromLedger: ledger, toLedger: ledger, count: 0, txHashes: [] };
+          page.malformed.toLedger = ledger;
+          page.malformed.count++;
+          if (page.malformed.txHashes.length < 5) page.malformed.txHashes.push(event.txHash ?? "unknown");
         }
       }
       yield page;

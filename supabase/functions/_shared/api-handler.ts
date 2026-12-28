@@ -93,6 +93,7 @@ export interface ApiStore {
   createOrder(input: CreateOrderInput): Promise<CreateOrderResult>;
   listOrders(userId: string, limit: number): Promise<PaymentOrder[]>;
   getOrderForUser(orderId: string, userId: string): Promise<PaymentOrder | null>;
+  hasFinding(orderId: string, txHash: string): Promise<boolean>;
   orchestration: OrchestrationDeps;
 }
 
@@ -445,6 +446,13 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       // lost race returns the winner's current order.
       const result = await confirmPayment(order, payment, deps);
       if (result.outcome === "rejected") throw new ApiError(400, result.message, result.code);
+      if (result.outcome === "held") {
+        throw new ApiError(
+          409,
+          "We received this payment and our team is checking it. Please do not pay again. Contact support with your transaction hash.",
+          "payment_under_review",
+        );
+      }
 
       const updated = await deps.getOrderForUser(orderId, user.userId);
       if (!updated) throw new ApiError(500, "order disappeared after confirmation", "internal");

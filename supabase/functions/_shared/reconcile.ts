@@ -17,8 +17,9 @@
 // cheap payments: that may delay a real one behind them, never hide it.
 //
 // The position only moves past a page when every payment on it has been
-// dealt with for good - settled, failed, or recorded as a finding - because
-// nothing before the position is ever read again.
+// dealt with for good - settled, failed, or recorded as a finding - and
+// anything unreadable is recorded in scan_gaps, because nothing before the
+// position is ever read again.
 //
 // Safe to run at the same time as the API and as itself: it uses the same
 // confirmPayment(), whose conditional UPDATEs let exactly one worker through.
@@ -52,6 +53,18 @@ export interface PaymentFinding {
   reason: string;
 }
 
+/** Something the scan went past without being able to read it. Stored, since
+ * the scan never comes back. */
+export interface ScanGap {
+  kind: "missed_ledgers" | "malformed_events";
+  fromLedger: number;
+  toLedger: number;
+  /** null for missed ledgers: nobody knows. */
+  eventCount: number | null;
+  /** A few examples, not all of them. */
+  txHashes: string[];
+}
+
 export interface ReconcileDeps extends ConfirmPaymentDeps {
   now(): Date;
   /** Stop starting new work after this long, so the platform never kills
@@ -66,6 +79,8 @@ export interface ReconcileDeps extends ConfirmPaymentDeps {
   listStuckPaying(updatedBefore: Date): Promise<StuckOrder[]>;
   /** Idempotent, and never touches a finding that already exists. */
   recordFinding(finding: PaymentFinding): Promise<void>;
+  /** Idempotent. */
+  recordScanGap(gap: ScanGap): Promise<void>;
   /** Everything in the open_payment_issues view, from any run. */
   countOpenIssues(): Promise<number>;
 }
@@ -80,6 +95,8 @@ export interface OperatorItem {
     | "duplicate_payment"
     /** The same order paid twice in one transaction. */
     | "ambiguous_payment"
+    /** `funded`, but its payment has a finding, so it will not be settled. */
+    | "held_payment"
     /** `funded`, but the RPC no longer has the transaction to re-check. */
     | "unverifiable_funded";
   orderId: string;
@@ -107,7 +124,6 @@ export interface ReconcileSummary {
     /** false: there is more to read, which the next run will continue with. */
     reachedTip: boolean;
     malformed: number;
-    malformedTxHashes: string[];
   };
   settled: number;
   refundOwed: number;
@@ -141,7 +157,6 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
       tip: null,
       reachedTip: false,
       malformed: 0,
-      malformedTxHashes: [],
     },
     settled: 0,
     refundOwed: 0,
@@ -157,18 +172,15 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
    * one of these: the earlier payment comes first, next time. */
   const interrupted = new Set<string>();
 
+  /** One finding per token that moved: amounts in different tokens cannot be
+   * added up, and each has to be refunded in its own. */
   async function find(kind: PaymentFinding["kind"], order: PaymentOrder, group: OnchainPayment[], reason: string) {
-    const { txHash, payer, token } = group[0];
+    const { txHash, payer } = group[0];
     summary.needsOperator.push({ kind, orderId: order.id, txHash, detail: reason });
-    await deps.recordFinding({
-      kind,
-      orderId: order.id,
-      txHash,
-      payer,
-      token,
-      amountStroops: group.reduce((sum, p) => sum + p.amountStroops, 0n),
-      reason,
-    });
+    for (const token of new Set(group.map((p) => p.token))) {
+      const amountStroops = group.reduce((sum, p) => p.token === token ? sum + p.amountStroops : sum, 0n);
+      await deps.recordFinding({ kind, orderId: order.id, txHash, payer, token, amountStroops, reason });
+    }
   }
 
   /** Compares a payment with the one already on record for its order. */
@@ -189,6 +201,18 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
         return true;
       case "rejected":
         await find("rejected_payment", order, [payment], result.code);
+        return false;
+      case "held":
+        // In `quote` the finding says it all. A `funded` order would wait
+        // here forever unnoticed once its finding is resolved, so say so.
+        if (order.status === "funded") {
+          summary.needsOperator.push({
+            kind: "held_payment",
+            orderId: order.id,
+            txHash: payment.txHash,
+            detail: "has a finding in payment_findings, so it will not be settled",
+          });
+        }
         return false;
       case "raced": {
         // Someone else moved the order. Usually with this same payment; if
@@ -235,10 +259,9 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
         summary.unknownOrders++;
         continue;
       }
-      if (payment.payer !== order.stellarAddress) {
-        summary.foreignPayments++;
-        continue;
-      }
+      const own = group.filter((p) => p.payer === order.stellarAddress);
+      summary.foreignPayments += group.length - own.length;
+      if (own.length === 0) continue;
       if (interrupted.has(order.id) || spent(1)) {
         summary.deferred++;
         complete = false;
@@ -246,10 +269,10 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
       }
       try {
         if (order.status !== "quote" || recorded.has(order.id)) {
-          await compareWithRecorded(order, recorded.get(order.id) ?? order.onchainTxHash, group);
+          await compareWithRecorded(order, recorded.get(order.id) ?? order.onchainTxHash, own);
         } else if (group.length > 1) {
-          const parts = group.map((p) => `${p.amountStroops} of ${p.token}`).join(", ");
-          await find("ambiguous_payment", order, group, `paid ${group.length} times in one transaction: ${parts}`);
+          // Counting strangers' payments too, because the API does.
+          await find("ambiguous_payment", order, own, `paid ${group.length} times in one transaction`);
         } else if (await confirm(order, payment)) {
           recorded.set(order.id, payment.txHash);
         }
@@ -299,15 +322,25 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
       summary.scan.payments += page.payments.length;
       summary.scan.fromLedger ??= page.fromLedger;
       summary.scan.tip = page.tip;
-      summary.scan.malformed += page.malformedTxHashes.length;
-      summary.scan.malformedTxHashes.push(
-        ...page.malformedTxHashes.slice(0, 20 - summary.scan.malformedTxHashes.length),
-      );
+      summary.scan.malformed += page.malformed?.count ?? 0;
+      // One row a page, however many events: anyone can send unreadable ones.
+      const gaps: ScanGap[] = [];
+      if (page.malformed) {
+        const { fromLedger, toLedger, count, txHashes } = page.malformed;
+        gaps.push({ kind: "malformed_events", fromLedger, toLedger, eventCount: count, txHashes });
+      }
       if (page.missedLedgers) {
         const { from, to } = page.missedLedgers;
         summary.errors.push(
           `the RPC no longer has ledgers ${from}-${to}, which were never scanned: check them in a block explorer`,
         );
+        gaps.push({ kind: "missed_ledgers", fromLedger: from, toLedger: to, eventCount: null, txHashes: [] });
+      }
+      try {
+        for (const gap of gaps) await deps.recordScanGap(gap);
+      } catch (err) {
+        summary.errors.push(`recording a scan gap: ${message(err)}`);
+        canAdvance = false;
       }
 
       // After an incomplete page, keep helping later orders, but leave the

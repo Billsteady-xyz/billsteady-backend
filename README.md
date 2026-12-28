@@ -153,6 +153,8 @@ Beyond the per-route codes:
   outside `A-Z a-z 0-9 space + . / _ -`, `idempotencyKey` over 128 or outside
   `A-Z a-z 0-9 . _ : -`, or `amountKobo` outside 5,000 to
   `MAX_ORDER_AMOUNT_KOBO` (default 10,000,000).
+- `409 payment_under_review` from `onchain-confirmed`: the payment was put aside
+  for a person. Tell the user not to pay again; retrying will not help.
 - `409 idempotency_conflict`: the key was already used for different terms.
 - `401 challenge_used` / `challenge_invalid` from `sep10-auth`: ask for a new
   challenge and sign again.

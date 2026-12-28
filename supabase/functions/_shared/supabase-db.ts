@@ -305,6 +305,16 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
       return rows.length > 0 ? toPaymentOrder(rows[0]) : null;
     },
 
+    async hasFinding(orderId: string, txHash: string) {
+      const rows = await client.select("payment_findings", {
+        select: "id",
+        order_id: `eq.${orderId}`,
+        tx_hash: `eq.${txHash}`,
+        limit: 1,
+      });
+      return rows.length > 0;
+    },
+
     orchestration,
   };
 }
@@ -324,6 +334,7 @@ export function createReconcileStore(
   | "listFundedOrders"
   | "listStuckPaying"
   | "recordFinding"
+  | "recordScanGap"
   | "countOpenIssues"
 > {
   return {
@@ -377,7 +388,18 @@ export function createReconcileStore(
         token: f.token,
         amount_stroops: f.amountStroops.toString(),
         reason: f.reason,
-      }, { onConflict: "order_id,tx_hash,kind", resolution: "ignore-duplicates" });
+      }, { onConflict: "order_id,tx_hash,kind,token", resolution: "ignore-duplicates" });
+    },
+
+    async recordScanGap(gap) {
+      await client.insert("scan_gaps", {
+        router_contract_id: routerContractId,
+        kind: gap.kind,
+        from_ledger: gap.fromLedger,
+        to_ledger: gap.toLedger,
+        event_count: gap.eventCount,
+        tx_hashes: gap.txHashes,
+      }, { onConflict: "router_contract_id,kind,from_ledger,to_ledger", resolution: "ignore-duplicates" });
     },
 
     async countOpenIssues() {

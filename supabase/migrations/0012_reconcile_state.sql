@@ -6,7 +6,9 @@
 -- position stored, each run continues where the last one ended.
 --
 -- Keyed by router, so a new router (or mainnet) starts from scratch.
--- Deleting the row is safe: the next run rescans the default window.
+-- Deleting the row makes the next run read RECONCILE_LOOKBACK_LEDGERS back
+-- (by default, all the RPC keeps). Payments older than that are then never
+-- read, and with the position gone nothing can report them as missed.
 --
 -- Append-only: adds one table, touches nothing existing.
 

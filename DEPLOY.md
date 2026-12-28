@@ -29,8 +29,9 @@ This applies the twelve migrations (`supabase/migrations/0001..0012`) and
 their RLS policies.
 
 **Always push migrations before deploying functions.** `sep10-auth` calls a
-function that 0010 creates: deployed without it, nobody can sign in. 0009
-to 0012 only add tables, a view and functions, so the previously deployed code
+function that 0010 creates: deployed without it, nobody can sign in, and `api`
+cannot confirm payments without 0011. 0009 to 0012 only add tables, a view
+and functions, so the previously deployed code
 keeps working while you do this, and redeploying the old functions is a safe
 rollback.
 
@@ -72,10 +73,12 @@ supabase secrets set \
 
 `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are injected automatically in
 a deployed function; they are only needed when running locally. `XLM_TOKEN_ADDRESS`
-and `USDC_TOKEN_ADDRESS` are optional — both have verified testnet defaults.
+and `USDC_TOKEN_ADDRESS` are optional on testnet, where both have verified
+defaults. Off testnet (by `SEP10_NETWORK_PASSPHRASE` or `STELLAR_RPC_URL`) both
+are required: `api` and `reconcile` will not start without them.
 Two more are optional: `MAX_ORDER_AMOUNT_KOBO` (default `10000000`, 100,000
-naira per order) and `RECONCILE_LOOKBACK_LEDGERS` (default `17280`, about a
-day, used only when there is no saved position). `reconcile` refuses to run (503) unless `RECONCILE_SECRET` is at least
+naira per order) and `RECONCILE_LOOKBACK_LEDGERS` (default `120960`,
+about seven days, used only when there is no saved position). `reconcile` refuses to run (503) unless `RECONCILE_SECRET` is at least
 32 characters. `reconcile` and `api` read the same `ROUTER_CONTRACT_ID`,
 token addresses and `BILLSTEADY_DEMO_MODE`.
 `SEP10_WEB_AUTH_DOMAIN` must be the *deployed* web origin, not `localhost`.
@@ -132,10 +135,13 @@ Someone must check this list every day. Nothing sends an alert yet.
 
 ```sql
 -- refunds owed
-select * from public.open_payment_issues where kind <> 'stuck_paying' order by since;
+select * from public.open_payment_issues where payer is not null and kind <> 'stuck_paying' order by since;
 
 -- crashed while paying the biller: check with the biller FIRST
 select * from public.open_payment_issues where kind = 'stuck_paying' order by since;
+
+-- things the scan could not read: look on-chain, no order is known
+select * from public.open_payment_issues where kind in ('missed_ledgers', 'malformed_events') order by since;
 ```
 
 | kind | meaning | what to do |
@@ -149,6 +155,12 @@ select * from public.open_payment_issues where kind = 'stuck_paying' order by si
 `amount_stroops` is what moved, except for `failed_order`, where it is the
 quoted amount and the user may have sent more. Check `tx_hash` in a block
 explorer before refunding.
+
+A payment with a finding is never settled, even after the finding is resolved,
+because it may already have been refunded. The user sees "our team is checking
+it" (`payment_under_review`). To settle one instead, make sure it was **not**
+refunded, delete its row from `payment_findings`, then rescan (below) or let the
+user confirm again.
 
 Once the money is returned, close the issue. A finding:
 
@@ -164,20 +176,30 @@ update public.payment_orders set status = 'refunded'
 where id = '<order_id>' and status = 'failed';
 ```
 
-Two things are only in the response and the function's logs, not in that
-list: `unverifiable_funded` (a `funded` order whose transaction the RPC no
-longer has; repeated on every run) and `scan.malformed` (a payment event this
-code could not read; reported once).
+A scan gap, once you have looked at those ledgers:
+
+```sql
+update public.scan_gaps set resolved_at = now()
+where from_ledger = <from> and to_ledger = <to> and resolved_at is null;
+```
+
+Two kinds are only in the response and the function's logs, repeated on every
+run: `unverifiable_funded` (a `funded` order whose transaction the RPC no longer
+has) and `held_payment` (a `funded` order whose payment has a finding).
 
 ### Where it reads from
 
 Each run continues where the last one ended (`public.reconcile_state`). The
 RPC keeps about seven days of events: if the schedule is down for longer, the
-next run says in `errors` which ledgers were lost.
+next run says in `errors` which ledgers were lost, and lists them as an open
+issue.
 
 To rescan, delete the row. The next run then reads the last
-`RECONCILE_LOOKBACK_LEDGERS` (120960 is about seven days). Rescanning is
-always safe: nothing is paid or recorded twice.
+`RECONCILE_LOOKBACK_LEDGERS`, by default everything the RPC keeps. Nothing is
+paid or recorded twice. But the row is also what reveals a gap: if `reconcile`
+has been down for longer than the RPC's history, let it run once **before**
+deleting the row, or the lost ledgers are never reported. The same goes for
+payments older than a lookback you have shortened.
 
 ```sql
 delete from public.reconcile_state;

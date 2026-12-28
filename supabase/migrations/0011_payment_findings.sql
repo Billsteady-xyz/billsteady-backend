@@ -6,7 +6,9 @@
 -- moved. Reporting them only in an HTTP response meant they were forgotten
 -- once they left the scan window. They stay here until someone resolves them.
 --
--- Append-only: adds one table, one view and one function.
+-- scan_gaps does the same for what reconcile could not read at all.
+--
+-- Append-only: adds two tables, one view and one function.
 
 create table public.payment_findings (
   id bigint generated always as identity primary key,
@@ -22,9 +24,11 @@ create table public.payment_findings (
   amount_stroops numeric(39,0) not null check (amount_stroops > 0),
   reason text not null,
   first_seen_at timestamptz not null default now(),
-  -- Set by a person once the money is returned. Nothing else writes it.
+  -- Set by a person once the money is returned. Nothing else writes it. A
+  -- payment with a finding is never settled, resolved or not: deleting the
+  -- row is the only way to let it through.
   resolved_at timestamptz,
-  constraint payment_findings_unique unique (order_id, tx_hash, kind)
+  constraint payment_findings_unique unique (order_id, tx_hash, kind, token)
 );
 
 create index payment_findings_open_idx on public.payment_findings (first_seen_at) where resolved_at is null;
@@ -35,9 +39,31 @@ alter table public.payment_findings enable row level security;
 revoke all on public.payment_findings from public, anon, authenticated, service_role;
 grant select, insert on public.payment_findings to service_role;
 
+-- Ledgers the RPC dropped before they were read, and events that could not be
+-- decoded. Anyone can send the latter, so there is one row per page of events
+-- with a count, not one per event.
+create table public.scan_gaps (
+  id bigint generated always as identity primary key,
+  router_contract_id text not null,
+  kind text not null check (kind in ('missed_ledgers', 'malformed_events')),
+  from_ledger bigint not null,
+  to_ledger bigint not null,
+  event_count integer,
+  -- A few examples only.
+  tx_hashes text[] not null default '{}' check (cardinality(tx_hashes) <= 5),
+  first_seen_at timestamptz not null default now(),
+  resolved_at timestamptz,
+  constraint scan_gaps_unique unique (router_contract_id, kind, from_ledger, to_ledger)
+);
+
+alter table public.scan_gaps enable row level security;
+revoke all on public.scan_gaps from public, anon, authenticated, service_role;
+grant select, insert on public.scan_gaps to service_role;
+
 -- One list of everything waiting on a person, wherever it is stored.
 --   failed_order  refund owed: the payment is on record, the biller was not paid
 --   stuck_paying  check with the biller first; not known to be a refund
+--   missed_ledgers, malformed_events  look on-chain; no order is known
 -- 10 minutes matches STUCK_PAYING_MS in _shared/reconcile.ts.
 create view public.open_payment_issues
 with (security_invoker = true)
@@ -66,7 +92,20 @@ as
     o.updated_at
   from public.payment_orders o
   where o.status = 'failed'
-     or (o.status = 'paying' and o.updated_at < now() - interval '10 minutes');
+     or (o.status = 'paying' and o.updated_at < now() - interval '10 minutes')
+  union all
+  select
+    g.kind,
+    null,
+    g.tx_hashes[1],
+    null,
+    null,
+    null,
+    format('ledgers %s-%s, %s event(s): %s', g.from_ledger, g.to_ledger,
+      coalesce(g.event_count::text, 'unknown'), array_to_string(g.tx_hashes, ' ')),
+    g.first_seen_at
+  from public.scan_gaps g
+  where g.resolved_at is null;
 
 revoke all on public.open_payment_issues from public, anon, authenticated, service_role;
 grant select on public.open_payment_issues to service_role;
