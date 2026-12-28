@@ -141,12 +141,38 @@ blocked before it is ever sent.
 
 `assetAmountStroops` is a decimal string on the wire, never a JS number.
 
+Errors are `{ error, code }`, and `error` is written to be shown to a user.
+Beyond the per-route codes:
+
+- `429 rate_limited`, with `Retry-After` in seconds (readable cross-origin).
+  Per user per minute: 120 confirmations, 120 reads, 20 verifications, 20 new
+  orders. `sep10-auth`: 120 requests per minute per client IP.
+- `413 body_too_large`: over 4 KB on `api`, 16 KB on `sep10-auth`.
+- `400 invalid_request`: among others, `customerRef` over 40 characters or
+  outside `A-Z a-z 0-9 space + . / _ -`, `idempotencyKey` over 128 or outside
+  `A-Z a-z 0-9 . _ : -`, or `amountKobo` outside 5,000 to
+  `MAX_ORDER_AMOUNT_KOBO` (default 10,000,000).
+- `409 idempotency_conflict`: the key was already used for different terms.
+- `401 challenge_used` / `challenge_invalid` from `sep10-auth`: ask for a new
+  challenge and sign again.
+
+`onchain-confirmed` answers 200 with `status: "failed"` when the payment
+landed more than 5 minutes after `expiresAt`. The payment is recorded, the
+biller is not paid, and `failureReason` tells the user a refund is owed.
+
+### The `reconcile` function
+
+`POST` with `Authorization: Bearer <RECONCILE_SECRET>`, run on a schedule. It
+scans the router's recent `BillPaid` events and confirms payments the browser
+never reported, resumes orders left in `funded`, and reports (never touches)
+orders stuck in `paying`. See [DEPLOY.md](DEPLOY.md) for scheduling and what
+to do with its report.
+
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All eight migrations and all four RLS/schema test files
-(`0001_core_rls_test.sql`, `0003_payment_orders_test.sql`,
-`0004_pivot_test.sql`, `0005_billers_and_quotes_test.sql`) were run
+work here. All ten migrations and all six RLS/schema test files in
+`supabase/tests/` were run
 together, in sequence, for real, against a throwaway native PostgreSQL 15
 cluster with a stand-in `auth` schema/roles —
 **this time committed to the repo**
@@ -173,7 +199,7 @@ local Postgres (those extensions aren't installable without Docker) — moot
 now, since `0004_pivot.sql` drops the `reminders` table those statements
 were scheduling against anyway.
 
-The Deno suite is now 121 tests (`deno test --allow-net --allow-env
+The Deno suite is now 191 tests (`deno test --allow-net --allow-env
 supabase/functions/`) and covers the HTTP routes, the store's conditional
 transitions and idempotent replay, RPC decoding against
 soroban-sdk-encoded events, SEP-10 (including CORS preflight), and the
@@ -206,8 +232,8 @@ VTpass responses are only accepted on the documented `000` business code.
 - **#4** (VTpass integration) — left open, still accurate: still blocked on
   a real VTpass sandbox account, now with a real client (`vtpass.ts`)
   waiting for one.
-- **#5** (reconciliation job) — left open: still relevant, `payment_orders`
-  still needs a "stuck in `paying` too long" sweep.
+- **#5** (reconciliation job) — built as the `reconcile` function; close it
+  once it is deployed and scheduled (see [DEPLOY.md](DEPLOY.md)).
 - **#6** (WhatsApp reminders) — closed: there's nothing left to remind
   about in the new flow.
 

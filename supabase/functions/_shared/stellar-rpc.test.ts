@@ -448,3 +448,12 @@ Deno.test("scan: an RPC failure part way keeps the events already read", async (
   assertEquals(result.payments.length, 1);
   assert(result.error?.includes("502"));
 });
+
+Deno.test("scan: a lookback longer than the chain itself is clamped, not sent as ledger 1", async () => {
+  const { scan, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], {
+    oldest: TIP - 100,
+    lookbackLedgers: TIP * 2,
+  });
+  assertEquals((await scan()).retentionClamped, true);
+  assert((requests[0].startLedger as number) > TIP - 100);
+});

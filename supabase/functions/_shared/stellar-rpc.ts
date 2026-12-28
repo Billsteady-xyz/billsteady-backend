@@ -293,7 +293,7 @@ export function createBillPaidScanner(config: BillPaidScannerConfig): () => Prom
       const tip = health.latestLedger;
       const wanted = Math.max(1, tip - config.lookbackLedgers);
       const oldest = (health.oldestLedger ?? 0) + RETENTION_MARGIN;
-      scan.retentionClamped = wanted > 1 && wanted < oldest;
+      scan.retentionClamped = wanted < oldest;
       scan.fromLedger = scan.retentionClamped ? Math.min(oldest, tip) : wanted;
       scan.toLedger = tip;
 

@@ -156,7 +156,7 @@ export function routePath(pathname: string): string {
 
 /** Every valid body is under 500 bytes. */
 const MAX_BODY_BYTES = 4_096;
-/** 50 naira. Below this the fees outweigh the bill. */
+/** 50 naira: a floor against dust orders. */
 export const MIN_ORDER_AMOUNT_KOBO = 5_000;
 /** 100,000 naira: above any ordinary utility bill, and the most one order can
  * lose while the contract is unaudited. MAX_ORDER_AMOUNT_KOBO overrides it. */

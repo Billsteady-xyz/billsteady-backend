@@ -21,6 +21,16 @@ file describes the security model and how to report a problem.
 - **Payment orders are idempotent and move only forward.** Status
   transitions are conditional UPDATEs; a zero-row update is a race, not a
   double-settlement.
+- **A signed login challenge works once** (0010), so a captured one cannot
+  be exchanged for more sessions.
+- **Late payments are never settled.** A payment whose ledger closed more
+  than 5 minutes after the quote expired is recorded and marked as refund
+  owed; the biller is not called.
+- **Rate limits** are per user on `api` and per client IP on `sep10-auth`.
+  They fail open and the IP can be forged if Cloudflare's header is missing,
+  so they are a brake on abuse, not an access control.
+- **`reconcile` needs its own secret**, compared in constant time, and
+  refuses to run without one.
 - **Money is integer minor units** (kobo for NGN, stroops on-chain). No
   floats.
 - **No secrets in code, logs, or committed files.** Configuration comes from
@@ -28,7 +38,7 @@ file describes the security model and how to report a problem.
 
 ## Status (honest)
 
-121 Deno tests pass against in-memory fakes; the schema and RLS were run
+191 Deno tests pass against in-memory fakes; the schema and RLS were run
 against a throwaway native Postgres cluster. Nothing has been exercised
 against a live Supabase project, and the self-issued session JWT has not
 been confirmed against a real PostgREST gateway. There is no VTpass sandbox
