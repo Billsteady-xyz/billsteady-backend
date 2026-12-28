@@ -28,11 +28,21 @@ export interface Deps {
   findOrCreateUserByStellarAddress: (stellarAddress: string) => Promise<{ id: string }>;
 }
 
-/** Requests per client IP per minute. A sign-in takes two, so this is about
- * 60 sign-ins. High because Nigerian mobile networks put many customers
- * behind one shared address, and they must not lock each other out. */
-const SIGN_IN_LIMIT = 120;
-const SIGN_IN_WINDOW_SECONDS = 60;
+/**
+ * Per minute. Nigerian mobile networks put many customers behind one shared
+ * address, so an IP limit must never let one device lock out the rest:
+ *
+ *   - a sign-in with a valid signature is never limited by IP, only by its
+ *     own account;
+ *   - only failed attempts count against the IP, and hitting that limit
+ *     blocks nothing but further failures;
+ *   - asking for a challenge is limited by IP because there is nothing else
+ *     to go on, so that limit is high. It costs one signature to answer.
+ */
+const RATE_WINDOW_SECONDS = 60;
+const CHALLENGES_PER_IP = 600;
+const FAILURES_PER_IP = 120;
+const SIGN_INS_PER_ACCOUNT = 10;
 /** A signed challenge is about 1-2 KB of base64. */
 const MAX_BODY_BYTES = 16_384;
 
@@ -59,12 +69,23 @@ async function route(req: Request, deps: Deps): Promise<Response> {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  const rate = await deps.rateLimit(`sep10:${clientIp(req)}`, SIGN_IN_LIMIT, SIGN_IN_WINDOW_SECONDS);
-  if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
+  /** A 429 if this address is over the limit, else null. */
+  async function limitByIp(bucket: "get" | "failed", limit: number): Promise<Response | null> {
+    const ip = clientIp(req);
+    if (!ip) {
+      console.warn("sep10-auth: no client IP in the request headers, skipping the IP rate limit");
+      return null;
+    }
+    const rate = await deps.rateLimit(`sep10:${bucket}:${ip}`, limit, RATE_WINDOW_SECONDS);
+    return rate.allowed ? null : tooManyRequests(rate.retryAfterSeconds);
+  }
 
   const url = new URL(req.url);
 
   if (req.method === "GET") {
+    const limited = await limitByIp("get", CHALLENGES_PER_IP);
+    if (limited) return limited;
+
     const account = url.searchParams.get("account");
     if (!account) return json({ error: "missing required query param: account" }, 400);
     if (!StrKey.isValidEd25519PublicKey(account)) {
@@ -106,11 +127,20 @@ async function route(req: Request, deps: Deps): Promise<Response> {
 
     if (!result.ok) {
       console.warn(`sep10-auth: challenge rejected: ${result.reason}`);
+      const limited = await limitByIp("failed", FAILURES_PER_IP);
+      if (limited) return limited;
       return json(
         { error: "We could not verify your wallet's signature. Please sign in again.", code: "challenge_invalid" },
         401,
       );
     }
+
+    const rate = await deps.rateLimit(
+      `sep10:account:${result.clientAccountId}`,
+      SIGN_INS_PER_ACCOUNT,
+      RATE_WINDOW_SECONDS,
+    );
+    if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
 
     const user = await deps.findOrCreateUserByStellarAddress(result.clientAccountId);
     // Spent last, once nothing else can fail but signing the token, so a

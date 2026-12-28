@@ -34,11 +34,11 @@ Deno.test("clientIp: Cloudflare's header beats a spoofed x-forwarded-for", () =>
   assertEquals(ip({ "cf-connecting-ip": "203.0.113.9", "x-forwarded-for": "1.2.3.4, 203.0.113.9" }), "203.0.113.9");
 });
 
-Deno.test("clientIp: falls back to the first x-forwarded-for hop, then to one shared bucket", () => {
+Deno.test("clientIp: falls back to the first x-forwarded-for hop, then to unknown", () => {
   assertEquals(ip({ "x-forwarded-for": "198.51.100.7, 10.0.0.1" }), "198.51.100.7");
-  assertEquals(ip({}), "unknown");
-  assertEquals(ip({ "x-forwarded-for": "'; drop table--" }), "unknown");
-  assertEquals(ip({ "cf-connecting-ip": "9".repeat(5000) }), "unknown");
+  assertEquals(ip({}), null);
+  assertEquals(ip({ "x-forwarded-for": "'; drop table--" }), null);
+  assertEquals(ip({ "cf-connecting-ip": "9".repeat(5000) }), null);
 });
 
 Deno.test("clientIp: an IPv6 client is one /64, however many addresses it rotates through", () => {

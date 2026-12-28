@@ -4,7 +4,7 @@
 -- reset constantly and never be shared. One upsert per request in Postgres
 -- is atomic across all of them.
 --
--- bucket_key looks like 'api:confirm:<user id>' or 'sep10:<client ip>'. An IP
+-- bucket_key looks like 'api:confirm:<user id>' or 'sep10:get:<client ip>'. An IP
 -- is personal data, so rows are deleted soon after their window ends.
 --
 -- Append-only: adds one table and one function, touches nothing existing.

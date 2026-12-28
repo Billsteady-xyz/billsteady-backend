@@ -71,9 +71,12 @@ function normalizeIp(raw: string): string | null {
  *
  * So treat the sign-in limit as a brake on ordinary abuse, not a wall. What
  * keeps accounts safe is the wallet signature.
+ *
+ * null when neither header holds an address. Callers must not limit on that:
+ * it would put every user in the world in one bucket.
  */
-export function clientIp(req: Request): string {
+export function clientIp(req: Request): string | null {
   const cloudflare = normalizeIp(req.headers.get("cf-connecting-ip") ?? "");
   if (cloudflare) return cloudflare;
-  return normalizeIp((req.headers.get("x-forwarded-for") ?? "").split(",")[0]) ?? "unknown";
+  return normalizeIp((req.headers.get("x-forwarded-for") ?? "").split(",")[0]);
 }
