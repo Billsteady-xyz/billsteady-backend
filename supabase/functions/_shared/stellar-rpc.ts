@@ -235,27 +235,26 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
 }
 
 export interface BillPaidScannerConfig extends OnchainVerifierConfig {
-  /** How far back from the tip to look. Clamped to what the RPC keeps. */
+  /** How far back to look when there is no saved cursor to continue from. */
   lookbackLedgers: number;
-  maxPages?: number;
   pageLimit?: number;
 }
 
-export interface BillPaidScan {
-  /** In ledger order, oldest first. */
+export interface BillPaidPage {
+  /** In ledger order, oldest first. All of one transaction's payments are on
+   * the same page. */
   payments: OnchainPayment[];
   /** bill_paid events this code could not read. Money may have moved. */
-  malformed: number;
   malformedTxHashes: string[];
-  fromLedger: number | null;
-  toLedger: number | null;
-  /** The window asked for reaches further back than the RPC's history. */
-  retentionClamped: boolean;
-  /** The page budget ran out before the tip. Oldest events come first, so
-   * nothing is lost for good: later runs reach the rest. */
-  truncated: boolean;
-  /** Set when the RPC failed part way; `payments` holds what was read. */
-  error?: string;
+  /** Pass this to a later scan to continue after this page. */
+  resumeCursor: string | null;
+  fromLedger: number;
+  tip: number;
+  /** Nothing newer to read. */
+  atTip: boolean;
+  /** Ledgers the RPC dropped before anyone scanned them, inclusive. Set on
+   * the first page only. */
+  missedLedgers: { from: number; to: number } | null;
 }
 
 /** Ledger encoded in an event cursor ("<toid>-<index>", ledger = toid >> 32). */
@@ -267,78 +266,119 @@ function cursorLedger(cursor: string): number {
   }
 }
 
-export function createBillPaidScanner(config: BillPaidScannerConfig): () => Promise<BillPaidScan> {
+/** The oldest ledger moves forward while we work; stay clear of the edge. */
+const RETENTION_MARGIN = 10;
+/** A cursor this far past the tip is not a lagging RPC node: the chain itself
+ * is shorter, i.e. testnet was reset. */
+const MAX_CURSOR_LEAD = 1_000;
+
+/**
+ * Reads the router's BillPaid events page by page, so the caller can act on
+ * each page, save its place and stop whenever it likes. Throws
+ * OnchainVerificationError if the RPC fails; pages already yielded stand.
+ */
+export function createBillPaidScanner(
+  config: BillPaidScannerConfig,
+): (savedCursor: string | null) => AsyncGenerator<BillPaidPage> {
   const rpc = createRpc(config);
-  const maxPages = config.maxPages ?? 30;
-  const pageLimit = config.pageLimit ?? 1000;
-  // The oldest ledger moves forward while we work; stay clear of the edge.
-  const RETENTION_MARGIN = 10;
+  const pageLimit = config.pageLimit ?? 500;
 
-  return async function scanBillPaidEvents(): Promise<BillPaidScan> {
-    const scan: BillPaidScan = {
-      payments: [],
-      malformed: 0,
-      malformedTxHashes: [],
-      fromLedger: null,
-      toLedger: null,
-      retentionClamped: false,
-      truncated: false,
-    };
-
-    try {
-      const health = await rpc<GetHealthResult>("getHealth", {});
-      if (typeof health.latestLedger !== "number") {
-        throw new OnchainVerificationError("Stellar RPC getHealth did not report a latest ledger", "rpc_error");
-      }
-      const tip = health.latestLedger;
-      const wanted = Math.max(1, tip - config.lookbackLedgers);
-      const oldest = (health.oldestLedger ?? 0) + RETENTION_MARGIN;
-      scan.retentionClamped = wanted < oldest;
-      scan.fromLedger = scan.retentionClamped ? Math.min(oldest, tip) : wanted;
-      scan.toLedger = tip;
-
-      const seen = new Set<string>();
-      let cursor: string | undefined;
-      let reachedTip = false;
-      for (let page = 0; page < maxPages && !reachedTip; page++) {
-        const result = await rpc<GetEventsResult>("getEvents", {
-          ...(cursor ? {} : { startLedger: scan.fromLedger }),
-          filters: [{ type: "contract", contractIds: [config.routerContractId] }],
-          pagination: { limit: pageLimit, ...(cursor ? { cursor } : {}) },
-        });
-        const events = result.events ?? [];
-
-        for (const event of events) {
-          if (!event || event.contractId !== config.routerContractId) continue;
-          if (event.inSuccessfulContractCall === false) continue;
-          if (event.id) {
-            if (seen.has(event.id)) continue;
-            seen.add(event.id);
-          }
-          const parsed = decodeBillPaid(event, config.routerContractId);
-          const ledgerClosedAt = closeTime(event);
-          if (parsed && ledgerClosedAt && event.txHash) {
-            scan.payments.push({ ...parsed, txHash: event.txHash.toLowerCase(), ledgerClosedAt });
-          } else if (decodeScVal(event.topic?.[0]) === "bill_paid") {
-            scan.malformed++;
-            if (scan.malformedTxHashes.length < 20) scan.malformedTxHashes.push(event.txHash ?? "unknown");
-          }
-        }
-
-        // An empty page is NOT the end: one call scans a limited number of
-        // ledgers (10,000 on testnet) and returns a cursor for the rest.
-        // Only a cursor at the tip ends the scan - and not after a full
-        // page, because the tip ledger may hold more events.
-        const next = result.cursor;
-        reachedTip = !next || (cursorLedger(next) >= tip && events.length < pageLimit);
-        if (!reachedTip && next === cursor) break; // no progress: give up as truncated
-        cursor = next;
-      }
-      scan.truncated = !reachedTip;
-    } catch (err) {
-      scan.error = err instanceof Error ? err.message : String(err);
-      scan.truncated = true;
+  return async function* scanBillPaidEvents(savedCursor) {
+    const health = await rpc<GetHealthResult>("getHealth", {});
+    const tip = health.latestLedger;
+    if (typeof tip !== "number") {
+      throw new OnchainVerificationError("Stellar RPC getHealth did not report a latest ledger", "rpc_error");
     }
-    return scan;
+    const oldest = health.oldestLedger ?? 0;
+
+    let cursor: string | null = null;
+    let fromLedger = Math.min(tip, Math.max(tip - config.lookbackLedgers, oldest + RETENTION_MARGIN));
+    let missedLedgers: BillPaidPage["missedLedgers"] = null;
+    const savedLedger = savedCursor ? cursorLedger(savedCursor) : -1;
+    if (savedCursor && savedLedger >= 0 && savedLedger <= tip + MAX_CURSOR_LEAD) {
+      if (savedLedger >= tip) {
+        yield {
+          payments: [],
+          malformedTxHashes: [],
+          resumeCursor: savedCursor,
+          fromLedger: savedLedger,
+          tip,
+          atTip: true,
+          missedLedgers: null,
+        };
+        return;
+      }
+      if (savedLedger < oldest) {
+        fromLedger = Math.min(tip, oldest + RETENTION_MARGIN);
+        missedLedgers = { from: savedLedger + 1, to: fromLedger - 1 };
+      } else {
+        cursor = savedCursor;
+        fromLedger = savedLedger;
+      }
+    }
+
+    const seen = new Set<string>();
+    while (true) {
+      const result = await rpc<GetEventsResult>("getEvents", {
+        ...(cursor ? {} : { startLedger: fromLedger }),
+        filters: [{ type: "contract", contractIds: [config.routerContractId] }],
+        pagination: { limit: pageLimit, ...(cursor ? { cursor } : {}) },
+      });
+      let events = result.events ?? [];
+      let next = result.cursor ?? null;
+
+      // An empty page is NOT the end: one call scans a limited number of
+      // ledgers (10,000 on testnet) and returns a cursor for the rest. Only
+      // a cursor at the tip ends the scan - and not after a full page,
+      // because the tip ledger may hold more events.
+      const full = events.length >= pageLimit;
+      const atTip = !next || (!full && cursorLedger(next) >= tip);
+
+      if (full) {
+        // The last transaction may continue on the next page. Leave all of
+        // it for then, so its payments are always judged together.
+        const cutHash = events[events.length - 1]?.txHash;
+        let keep = events.length;
+        while (keep > 0 && events[keep - 1]?.txHash === cutHash) keep--;
+        const lastKept = events[keep - 1]?.id;
+        if (lastKept) {
+          events = events.slice(0, keep);
+          next = lastKept;
+        }
+      }
+      if (!atTip && next === cursor) {
+        throw new OnchainVerificationError("Stellar RPC getEvents made no progress", "rpc_error");
+      }
+
+      const page: BillPaidPage = {
+        payments: [],
+        malformedTxHashes: [],
+        resumeCursor: next,
+        fromLedger,
+        tip,
+        atTip,
+        missedLedgers,
+      };
+      missedLedgers = null;
+      for (const event of events) {
+        if (!event || event.contractId !== config.routerContractId) continue;
+        if (event.inSuccessfulContractCall === false) continue;
+        if (event.id) {
+          // A repeat would look like the same order being paid twice.
+          if (seen.has(event.id)) continue;
+          seen.add(event.id);
+        }
+        const parsed = decodeBillPaid(event, config.routerContractId);
+        const ledgerClosedAt = closeTime(event);
+        if (parsed && ledgerClosedAt && event.txHash) {
+          page.payments.push({ ...parsed, txHash: event.txHash.toLowerCase(), ledgerClosedAt });
+        } else if (decodeScVal(event.topic?.[0]) === "bill_paid") {
+          page.malformedTxHashes.push(event.txHash ?? "unknown");
+        }
+      }
+      yield page;
+      if (atTip) return;
+      cursor = next;
+    }
   };
 }

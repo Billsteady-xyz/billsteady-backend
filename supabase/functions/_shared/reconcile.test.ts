@@ -4,7 +4,7 @@ import { OrderRaceError } from "./errors.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
 import { LATE_PAYMENT_REASON } from "./payment-check.ts";
 import { type PaymentFinding, reconcilePayments, type ReconcileDeps } from "./reconcile.ts";
-import { type BillPaidScan, OnchainVerificationError } from "./stellar-rpc.ts";
+import { type BillPaidPage, OnchainVerificationError } from "./stellar-rpc.ts";
 
 const PAYER = "GPAYER";
 const NOW = new Date("2026-11-11T12:00:00.000Z");
@@ -49,8 +49,9 @@ function paid(n: number, txN = n, overrides: Partial<OnchainPayment> = {}): Onch
 
 interface World {
   orders: PaymentOrder[];
+  /** One page holding these. For more than one page, use `pages`. */
   payments?: OnchainPayment[];
-  scan?: Partial<BillPaidScan>;
+  pages?: Array<Partial<BillPaidPage> | Error>;
   onRpc?: Map<string, OnchainPayment | Error>;
   stuck?: Array<{ id: string; updatedAt: string; onchainTxHash: string | null }>;
 }
@@ -58,6 +59,7 @@ interface World {
 function world(w: World) {
   const billerCalls: string[] = [];
   const findings = new Map<string, PaymentFinding>();
+  const cursor = { saved: null as string | null, loads: 0 };
   const find = (id: string) => w.orders.find((o) => o.id === id)!;
   // Mirrors the real store: a conditional UPDATE that loses throws.
   const move = (id: string, from: string, to: PaymentOrder["status"], patch: Partial<PaymentOrder> = {}) => {
@@ -70,17 +72,32 @@ function world(w: World) {
     now: () => NOW,
     timeBudgetMs: 60_000,
     expectedTokenAddress: (asset) => (asset === "XLM" ? "CXLM" : "CUSDC"),
-    scanPayments: () =>
-      Promise.resolve({
-        payments: w.payments ?? [],
-        malformed: 0,
-        malformedTxHashes: [],
-        fromLedger: 1,
-        toLedger: 2,
-        retentionClamped: false,
-        truncated: false,
-        ...w.scan,
-      }),
+    loadCursor: () => {
+      cursor.loads++;
+      return Promise.resolve(cursor.saved);
+    },
+    saveCursor: (c) => {
+      cursor.saved = c;
+      return Promise.resolve();
+    },
+    // Pages are numbered from 1; a saved cursor "p2" resumes at page 3.
+    async *scanPages(from) {
+      const pages = w.pages ?? [{ payments: w.payments ?? [] }];
+      for (let i = from ? Number(from.slice(1)) : 0; i < pages.length; i++) {
+        const page = pages[i];
+        if (page instanceof Error) throw page;
+        yield {
+          payments: [],
+          malformedTxHashes: [],
+          resumeCursor: `p${i + 1}`,
+          fromLedger: 1,
+          tip: 2,
+          atTip: i === pages.length - 1,
+          missedLedgers: null,
+          ...page,
+        };
+      }
+    },
     getOrdersByRefs: (refs) =>
       Promise.resolve(w.orders.filter((o) => refs.includes(o.orderRefHex)).map((o) => ({ ...o }))),
     listFundedOrders: () => Promise.resolve(w.orders.filter((o) => o.status === "funded").map((o) => ({ ...o }))),
@@ -112,7 +129,7 @@ function world(w: World) {
       markOrderFailed: (id, reason) => move(id, "paying", "failed", { failureReason: reason }),
     },
   };
-  return { deps, billerCalls, find, findings };
+  return { deps, billerCalls, find, findings, cursor };
 }
 
 Deno.test("reconcile: a paid quote nobody confirmed is settled, with its tx hash recorded", async () => {
@@ -181,7 +198,9 @@ Deno.test("reconcile: a stranger reusing a public order_ref neither blocks the r
 Deno.test("reconcile: a second payment for the same order is reported, not settled again", async () => {
   const w = world({ orders: [order(1)], payments: [paid(1, 1), paid(1, 2)] });
   const first = await reconcilePayments(w.deps);
+  w.cursor.saved = null; // as if an operator asked for a rescan
   const second = await reconcilePayments(w.deps);
+  assertEquals(w.findings.size, 1);
   for (const s of [first, second]) {
     assertEquals(s.needsOperator.map((i) => [i.kind, i.txHash]), [["duplicate_payment", tx(2)]]);
   }
@@ -255,8 +274,7 @@ Deno.test("reconcile: one order blowing up does not stop the others", async () =
 Deno.test("reconcile: a scan that failed part way still handles what it saw, and the other phases", async () => {
   const w = world({
     orders: [order(1), order(2, { status: "funded", onchainTxHash: tx(2) })],
-    payments: [paid(1)],
-    scan: { error: "Stellar RPC getEvents returned HTTP 502" },
+    pages: [{ payments: [paid(1)], atTip: false }, new Error("Stellar RPC getEvents returned HTTP 502")],
     onRpc: new Map([[tx(2), paid(2)]]),
   });
   const summary = await reconcilePayments(w.deps);
@@ -336,4 +354,119 @@ Deno.test("reconcile: a stranger's payment is never recorded, or anyone could fi
   const w = world({ orders: [order(1)], payments: [paid(1, 1, { payer: "GSTRANGER" })] });
   await reconcilePayments(w.deps);
   assertEquals(w.findings.size, 0);
+});
+
+// --- progress across runs ---------------------------------------------------
+
+Deno.test("reconcile: continues where the last run ended instead of rescanning", async () => {
+  const w = world({ orders: [order(1), order(2)], pages: [{ payments: [paid(1)] }, { payments: [paid(2)] }] });
+  assertEquals((await reconcilePayments(w.deps)).scan.payments, 2);
+  assertEquals(w.cursor.saved, "p2");
+  const second = await reconcilePayments(w.deps);
+  assertEquals(second.scan.payments, 0);
+});
+
+Deno.test("reconcile: a flood of made-up payments delays a real one but cannot hide it forever", async () => {
+  const spam = Array.from({ length: 5 }, (_, i) => ({ payments: [paid(50 + i, 5)] }));
+  const w = world({ orders: [order(1)], pages: [...spam, { payments: [paid(1)] }] });
+  let t = NOW.getTime();
+  w.deps.now = () => new Date(t);
+  const lookup = w.deps.getOrdersByRefs;
+  w.deps.getOrdersByRefs = (refs) => {
+    t += 25_000; // each page is slow: the 60 s budget covers three
+    return lookup(refs);
+  };
+  const first = await reconcilePayments(w.deps);
+  assertEquals([first.status, first.scan.reachedTip, w.cursor.saved], ["incomplete", false, "p3"]);
+  assertEquals(w.find("order-1").status, "quote");
+  let runs = 1;
+  while (w.find("order-1").status !== "paid" && runs < 5) {
+    await reconcilePayments(w.deps);
+    runs++;
+  }
+  assertEquals(runs, 3);
+});
+
+Deno.test("reconcile: never moves past a page with an order it failed to handle, yet still helps later ones", async () => {
+  const w = world({
+    orders: [order(1), order(2), order(3)],
+    pages: [{ payments: [paid(1)] }, { payments: [paid(2)] }, { payments: [paid(3)] }],
+  });
+  const real = w.deps.orchestration.markOrderFunded;
+  w.deps.orchestration.markOrderFunded = (id, h) =>
+    id === "order-2" ? Promise.reject(new Error("db down")) : real(id, h);
+  await reconcilePayments(w.deps);
+  assertEquals(w.cursor.saved, "p1");
+  assertEquals(["order-1", "order-2", "order-3"].map((id) => w.find(id).status), ["paid", "quote", "paid"]);
+
+  w.deps.orchestration.markOrderFunded = real;
+  await reconcilePayments(w.deps);
+  assertEquals(w.find("order-2").status, "paid");
+  assertEquals(w.cursor.saved, "p3");
+  assertEquals(w.billerCalls.length, 3);
+});
+
+Deno.test("reconcile: never moves past a page with deferred orders or an unrecorded finding", async () => {
+  const deferred = world({ orders: [order(1), order(2)], payments: [paid(1), paid(2)] });
+  let t = NOW.getTime();
+  deferred.deps.now = () => new Date(t);
+  deferred.deps.orchestration.payViaVtpass = () => {
+    t += 61_000;
+    return Promise.resolve({ providerRef: "p", receipt: {} });
+  };
+  await reconcilePayments(deferred.deps);
+  assertEquals(deferred.cursor.saved, null);
+
+  const unrecorded = world({ orders: [order(1)], payments: [paid(1, 1, { amountStroops: 7n })] });
+  unrecorded.deps.recordFinding = () => Promise.reject(new Error("db down"));
+  await reconcilePayments(unrecorded.deps);
+  assertEquals(unrecorded.cursor.saved, null);
+});
+
+Deno.test("reconcile: a payment that lost a race to a different one is recorded before moving on", async () => {
+  // The API records payment A between our read of the order and our update.
+  const w = world({ orders: [order(1)], payments: [paid(1, 2)] });
+  w.deps.orchestration.markOrderFunded = (id) => {
+    Object.assign(w.find(id), { status: "paid", onchainTxHash: tx(1) });
+    return Promise.reject(new OrderRaceError(id, "funded"));
+  };
+  await reconcilePayments(w.deps);
+  assertEquals([...w.findings.values()].map((f) => [f.kind, f.txHash]), [["duplicate_payment", tx(2)]]);
+  assertEquals(w.cursor.saved, "p1");
+});
+
+Deno.test("reconcile: after an interrupted payment, a second one waits and is then reported", async () => {
+  const w = world({ orders: [order(1)], payments: [paid(1, 1), paid(1, 2)], onRpc: new Map([[tx(1), paid(1)]]) });
+  const real = w.deps.orchestration.markOrderPaying;
+  w.deps.orchestration.markOrderPaying = () => Promise.reject(new Error("db down"));
+  await reconcilePayments(w.deps);
+  assertEquals([w.cursor.saved, w.findings.size], [null, 0]);
+  w.deps.orchestration.markOrderPaying = real;
+  await reconcilePayments(w.deps);
+  assertEquals(w.find("order-1").status, "paid");
+  assertEquals([...w.findings.values()].map((f) => f.txHash), [tx(2)]);
+});
+
+Deno.test("reconcile: ledgers lost to RPC retention are an error, and do not stop progress", async () => {
+  const w = world({ orders: [], pages: [{ missedLedgers: { from: 10, to: 20 } }] });
+  const summary = await reconcilePayments(w.deps);
+  assertEquals(summary.status, "incomplete");
+  assert(summary.errors[0].includes("10") && summary.errors[0].includes("20"));
+  assertEquals(w.cursor.saved, "p1");
+});
+
+Deno.test("reconcile: funded orders are resumed even when the scan would use the whole budget", async () => {
+  const w = world({
+    orders: [order(1, { status: "funded", onchainTxHash: tx(1) })],
+    pages: [{ payments: [paid(9)] }, {}],
+    onRpc: new Map([[tx(1), paid(1)]]),
+  });
+  let t = NOW.getTime();
+  w.deps.now = () => new Date(t);
+  w.deps.getOrdersByRefs = () => {
+    t += 120_000;
+    return Promise.resolve([]);
+  };
+  await reconcilePayments(w.deps);
+  assertEquals(w.find("order-1").status, "paid");
 });

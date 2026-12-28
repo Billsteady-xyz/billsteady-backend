@@ -312,7 +312,7 @@ Deno.test("payViaVtpass is the injected implementation, called with the order ro
 Deno.test("reconcile store: looks orders up by ref in bounded batches", async () => {
   const { client, calls } = fakeClient({ select: () => [orderRow()] });
   const refs = Array.from({ length: 120 }, (_, i) => i.toString(16).padStart(64, "0"));
-  const orders = await createReconcileStore(client).getOrdersByRefs(refs);
+  const orders = await createReconcileStore(client, "CROUTER").getOrdersByRefs(refs);
   assertEquals(calls.length, 3);
   assertEquals(calls[0].params.order_ref_hex, `in.(${refs.slice(0, 50).join(",")})`);
   assertEquals(orders.length, 3);
@@ -321,7 +321,7 @@ Deno.test("reconcile store: looks orders up by ref in bounded batches", async ()
 
 Deno.test("reconcile store: no refs means no query", async () => {
   const { client, calls } = fakeClient();
-  assertEquals(await createReconcileStore(client).getOrdersByRefs([]), []);
+  assertEquals(await createReconcileStore(client, "CROUTER").getOrdersByRefs([]), []);
   assertEquals(calls.length, 0);
 });
 
@@ -330,7 +330,7 @@ Deno.test("reconcile store: funded and stuck-paying lists filter by status and a
     select: (call) =>
       call.params.status === "eq.paying" ? [{ id: "x", updated_at: "2026-11-11T10:00:00Z", onchain_tx_hash: "h" }] : [],
   });
-  const store = createReconcileStore(client);
+  const store = createReconcileStore(client, "CROUTER");
   const cutoff = new Date("2026-11-11T11:50:00.000Z");
   await store.listFundedOrders(cutoff);
   const stuck = await store.listStuckPaying(cutoff);
@@ -343,7 +343,7 @@ Deno.test("reconcile store: funded and stuck-paying lists filter by status and a
 
 Deno.test("reconcile store: a finding is inserted once and never overwrites the existing row", async () => {
   const { client, calls } = fakeClient();
-  const store = createReconcileStore(client);
+  const store = createReconcileStore(client, "CROUTER");
   await store.recordFinding({
     kind: "duplicate_payment",
     orderId: "o",
@@ -366,4 +366,18 @@ Deno.test("reconcile store: a finding is inserted once and never overwrites the 
     reason: "r",
   });
   assertEquals(await store.countOpenIssues(), 3);
+});
+
+Deno.test("reconcile store: the cursor is one row per router", async () => {
+  const { client, calls } = fakeClient({ select: () => [{ cursor: "c1" }] });
+  const store = createReconcileStore(client, "CROUTER");
+  assertEquals(await store.loadCursor(), "c1");
+  assertEquals([calls[0].table, calls[0].params.router_contract_id], ["reconcile_state", "eq.CROUTER"]);
+  await store.saveCursor("c2");
+  assertEquals(calls[1].params.onConflict, "router_contract_id");
+  assertEquals(calls[1].params.resolution, "merge-duplicates");
+  const body = calls[1].body as Record<string, unknown>;
+  assertEquals([body.router_contract_id, body.cursor], ["CROUTER", "c2"]);
+  assert(Number.isFinite(Date.parse(String(body.updated_at))));
+  assertEquals(await createReconcileStore(fakeClient().client, "CROUTER").loadCursor(), null);
 });

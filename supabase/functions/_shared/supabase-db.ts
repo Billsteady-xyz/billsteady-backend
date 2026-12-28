@@ -315,8 +315,35 @@ const RECONCILE_LIST_LIMIT = 500;
 
 export function createReconcileStore(
   client: PostgrestClient,
-): Pick<ReconcileDeps, "getOrdersByRefs" | "listFundedOrders" | "listStuckPaying" | "recordFinding" | "countOpenIssues"> {
+  routerContractId: string,
+): Pick<
+  ReconcileDeps,
+  | "loadCursor"
+  | "saveCursor"
+  | "getOrdersByRefs"
+  | "listFundedOrders"
+  | "listStuckPaying"
+  | "recordFinding"
+  | "countOpenIssues"
+> {
   return {
+    async loadCursor() {
+      const rows = await client.select<{ cursor: string }>("reconcile_state", {
+        select: "cursor",
+        router_contract_id: `eq.${routerContractId}`,
+        limit: 1,
+      });
+      return rows[0]?.cursor ?? null;
+    },
+
+    async saveCursor(cursor) {
+      await client.insert("reconcile_state", {
+        router_contract_id: routerContractId,
+        cursor,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: "router_contract_id", resolution: "merge-duplicates" });
+    },
+
     async getOrdersByRefs(refs) {
       const orders: PaymentOrder[] = [];
       for (let i = 0; i < refs.length; i += REF_BATCH) {

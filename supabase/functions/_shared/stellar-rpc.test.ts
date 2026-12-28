@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { Address, Keypair, nativeToScVal, xdr } from "npm:@stellar/stellar-sdk@13";
-import { createBillPaidScanner, createOnchainVerifier, OnchainVerificationError } from "./stellar-rpc.ts";
+import { type BillPaidPage, createBillPaidScanner, createOnchainVerifier, OnchainVerificationError } from "./stellar-rpc.ts";
 import { orderRefToHex } from "./payment-event-indexer.ts";
 
 const ROUTER = "CA5VHLWTG7UXT6MKYWRMAVXSQ3J4SQFBG2RQVBYUKBAPHUTO7XEPQMOA";
@@ -337,9 +337,9 @@ const cursorAt = (ledger: number) => `${((BigInt(ledger) << 32n) | 0xffffffffn).
 
 function scannerWith(
   pages: Array<unknown>,
-  opts: { oldest?: number; lookbackLedgers?: number; maxPages?: number; pageLimit?: number } = {},
+  opts: { oldest?: number; lookbackLedgers?: number; pageLimit?: number; from?: string } = {},
 ) {
-  const requests: Array<Record<string, unknown>> = [];
+  const requests: Array<{ startLedger?: number; pagination: { limit: number; cursor?: string } }> = [];
   const fetchImpl = ((_url: string | URL | Request, init?: RequestInit) => {
     const { id, method, params } = JSON.parse(String(init?.body));
     let result: unknown;
@@ -355,51 +355,109 @@ function scannerWith(
     rpcUrl: RPC_URL,
     routerContractId: ROUTER,
     lookbackLedgers: opts.lookbackLedgers ?? 17_280,
-    maxPages: opts.maxPages,
     pageLimit: opts.pageLimit,
     fetchImpl,
   });
-  return { scan, requests };
+  return { requests, pages: () => Array.fromAsync(scan(opts.from ?? null)), scan };
 }
+const paymentsOf = (pages: BillPaidPage[]) => pages.flatMap((p) => p.payments);
 
 Deno.test("scan: an empty page is not the end - it keeps paging until the cursor reaches the tip", async () => {
   // Observed live on testnet: one getEvents call scans at most 10,000
   // ledgers and returns an empty page plus a cursor for the rest.
-  const { scan, requests } = scannerWith([
+  const { pages, requests } = scannerWith([
     { events: [], cursor: cursorAt(TIP - 7_280) },
     { events: [billPaidEvent({ ledger: TIP - 5 })], cursor: cursorAt(TIP) },
   ]);
-  const result = await scan();
-  assertEquals(result.payments.length, 1);
-  assertEquals(result.payments[0].txHash, TX_HASH);
-  assertEquals(result.payments[0].ledgerClosedAt.toISOString(), "2026-11-11T10:05:00.000Z");
-  assertEquals(result.truncated, false);
-  assertEquals(result.error, undefined);
+  const result = await pages();
+  assertEquals(result.map((p) => [p.payments.length, p.atTip, p.resumeCursor]), [
+    [0, false, cursorAt(TIP - 7_280)],
+    [1, true, cursorAt(TIP)],
+  ]);
+  assertEquals(result[1].payments[0].txHash, TX_HASH);
+  assertEquals(result[1].payments[0].ledgerClosedAt.toISOString(), "2026-11-11T10:05:00.000Z");
   assertEquals(requests.length, 2);
   assertEquals(requests[0].startLedger, TIP - 17_280);
   assertEquals(requests[1].startLedger, undefined, "startLedger and cursor are mutually exclusive");
-  assertEquals((requests[1].pagination as Record<string, unknown>).cursor, cursorAt(TIP - 7_280));
+  assertEquals(requests[1].pagination.cursor, cursorAt(TIP - 7_280));
 });
 
 Deno.test("scan: a full page at the tip is followed, since the last ledger may hold more", async () => {
-  const { scan } = scannerWith([
+  const { pages } = scannerWith([
     { events: [billPaidEvent({ ledger: TIP })], cursor: `${(BigInt(TIP) << 32n).toString()}-0000000001` },
     { events: [billPaidEvent({ ledger: TIP, orderRef: new Uint8Array(32).fill(7) })], cursor: cursorAt(TIP) },
     { events: [], cursor: cursorAt(TIP) },
   ], { pageLimit: 1 });
-  assertEquals((await scan()).payments.length, 2);
+  assertEquals(paymentsOf(await pages()).length, 2);
 });
 
-Deno.test("scan: never asks for ledgers the RPC no longer keeps, and says so", async () => {
-  const { scan, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], { oldest: TIP - 100 });
-  const result = await scan();
-  assert((requests[0].startLedger as number) > TIP - 100);
-  assertEquals(result.retentionClamped, true);
+Deno.test("scan: a transaction cut off by a full page moves whole to the next one", async () => {
+  // Otherwise the same order paid twice in one transaction could be split,
+  // and look like one good payment.
+  const cut = "cd".repeat(32);
+  const event = (id: string, txHash: string) => ({ ...billPaidEvent({ txHash }), id });
+  const { pages, requests } = scannerWith([
+    { events: [event("1-1", TX_HASH), event("2-1", cut)], cursor: "2-1" },
+    { events: [event("2-1", cut), event("2-2", cut)], cursor: "2-2" },
+    { events: [], cursor: cursorAt(TIP) },
+  ], { pageLimit: 2 });
+  const result = await pages();
+  assertEquals(result.map((p) => p.payments.map((x) => x.txHash)), [[TX_HASH], [cut, cut], []]);
+  assertEquals(result[0].resumeCursor, "1-1");
+  assertEquals(requests[1].pagination.cursor, "1-1");
+});
+
+Deno.test("scan: resumes from a saved cursor", async () => {
+  const { pages, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], { from: cursorAt(TIP - 50) });
+  const [page] = await pages();
+  assertEquals(requests[0].startLedger, undefined);
+  assertEquals(requests[0].pagination.cursor, cursorAt(TIP - 50));
+  assertEquals([page.atTip, page.missedLedgers], [true, null]);
+});
+
+Deno.test("scan: a cursor already at the tip asks for nothing and keeps its place", async () => {
+  for (const from of [cursorAt(TIP), cursorAt(TIP + 3)]) {
+    const { pages, requests } = scannerWith([], { from });
+    const result = await pages();
+    assertEquals(result.map((p) => [p.atTip, p.resumeCursor]), [[true, from]]);
+    assertEquals(requests.length, 0);
+  }
+});
+
+Deno.test("scan: a cursor older than the RPC's history restarts at the oldest ledger and says what was missed", async () => {
+  const { pages, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], {
+    oldest: TIP - 100,
+    from: cursorAt(TIP - 500),
+  });
+  const [page] = await pages();
+  const start = requests[0].startLedger!;
+  assert(start > TIP - 100);
+  assertEquals(page.missedLedgers, { from: TIP - 499, to: start - 1 });
+});
+
+Deno.test("scan: an unreadable cursor, or one from a longer chain (testnet reset), falls back to the lookback", async () => {
+  for (const from of ["junk", cursorAt(TIP + 100_000)]) {
+    const { pages, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], { from });
+    await pages();
+    assertEquals(requests[0].startLedger, TIP - 17_280);
+  }
+});
+
+Deno.test("scan: a first run never asks for ledgers the RPC no longer keeps", async () => {
+  for (const lookbackLedgers of [17_280, TIP * 2]) {
+    const { pages, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], {
+      oldest: TIP - 100,
+      lookbackLedgers,
+    });
+    const [page] = await pages();
+    assert(requests[0].startLedger! > TIP - 100);
+    assertEquals(page.missedLedgers, null);
+  }
 });
 
 Deno.test("scan: malformed bill_paid events are counted and skipped; other events are ignored", async () => {
   const good = billPaidEvent();
-  const { scan } = scannerWith([{
+  const { pages } = scannerWith([{
     events: [
       { ...billPaidEvent({ txHash: "cd".repeat(32) }), value: "not-xdr" },
       { ...good, topic: [b64(xdr.ScVal.scvSymbol("settlement_set"))] },
@@ -412,48 +470,35 @@ Deno.test("scan: malformed bill_paid events are counted and skipped; other event
     ],
     cursor: cursorAt(TIP),
   }]);
-  const result = await scan();
-  assertEquals(result.payments.length, 1);
-  assertEquals(result.malformed, 2);
-  assertEquals(result.malformedTxHashes, ["cd".repeat(32), "ef".repeat(32)]);
+  const [page] = await pages();
+  assertEquals(page.payments.length, 1);
+  assertEquals(page.malformedTxHashes, ["cd".repeat(32), "ef".repeat(32)]);
 });
 
-Deno.test("scan: an event repeated across pages is counted once", async () => {
-  const event = { ...billPaidEvent(), id: "0001-1" };
-  const { scan } = scannerWith([
-    { events: [event], cursor: cursorAt(TIP - 10) },
-    { events: [event], cursor: cursorAt(TIP) },
-  ]);
-  assertEquals((await scan()).payments.length, 1);
-});
-
-Deno.test("scan: is bounded, and reports truncation instead of hiding it", async () => {
-  const { scan, requests } = scannerWith(
-    [1, 2, 3, 4, 5].map((n) => ({ events: [], cursor: cursorAt(TIP - 1000 + n) })),
-    { maxPages: 3 },
-  );
-  assertEquals((await scan()).truncated, true);
-  assertEquals(requests.length, 3);
-});
-
-Deno.test("scan: a cursor that stops moving ends the scan as truncated, not as an endless loop", async () => {
-  const { scan, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP - 500) }]);
-  assertEquals((await scan()).truncated, true);
+Deno.test("scan: a cursor that stops moving is an error, not an endless loop", async () => {
+  const { pages, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP - 500) }]);
+  await assertRejects(pages, OnchainVerificationError, "progress");
   assertEquals(requests.length, 2);
 });
 
-Deno.test("scan: an RPC failure part way keeps the events already read", async () => {
+Deno.test("scan: an RPC failure part way comes after the pages already read", async () => {
   const { scan } = scannerWith([{ events: [billPaidEvent()], cursor: cursorAt(TIP - 500) }, new Error()]);
-  const result = await scan();
-  assertEquals(result.payments.length, 1);
-  assert(result.error?.includes("502"));
+  const seen: BillPaidPage[] = [];
+  await assertRejects(
+    async () => {
+      for await (const page of scan(null)) seen.push(page);
+    },
+    OnchainVerificationError,
+    "502",
+  );
+  assertEquals(paymentsOf(seen).length, 1);
 });
 
-Deno.test("scan: a lookback longer than the chain itself is clamped, not sent as ledger 1", async () => {
-  const { scan, requests } = scannerWith([{ events: [], cursor: cursorAt(TIP) }], {
-    oldest: TIP - 100,
-    lookbackLedgers: TIP * 2,
-  });
-  assertEquals((await scan()).retentionClamped, true);
-  assert((requests[0].startLedger as number) > TIP - 100);
+Deno.test("scan: an event the RPC sends twice is one payment, not two", async () => {
+  const event = { ...billPaidEvent(), id: "0001-1" };
+  const { pages } = scannerWith([
+    { events: [event, event], cursor: cursorAt(TIP - 10) },
+    { events: [event], cursor: cursorAt(TIP) },
+  ]);
+  assertEquals(paymentsOf(await pages()).length, 1);
 });

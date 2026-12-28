@@ -10,8 +10,8 @@ import { createPostgrestClient } from "../_shared/supabase-rest.ts";
 
 /** Anything shorter is a placeholder, not a secret: treat it as unset. */
 const MIN_SECRET_LENGTH = 32;
-/** About a day at 5 seconds a ledger, so a scheduler outage of several hours
- * loses nothing. The testnet RPC keeps about seven days. */
+/** Only for a first run, or after reconcile_state is cleared: about a day at
+ * 5 seconds a ledger. After that each run continues where the last ended. */
 const DEFAULT_LOOKBACK_LEDGERS = 17_280;
 /** Supabase stops a free-tier function at 150 seconds. */
 const TIME_BUDGET_MS = 90_000;
@@ -74,12 +74,12 @@ function buildRun(): () => Promise<ReconcileSummary> {
 
   return () =>
     reconcilePayments({
-      ...createReconcileStore(client),
+      ...createReconcileStore(client, chain.routerContractId),
       orchestration,
       expectedTokenAddress,
       now: () => new Date(),
       timeBudgetMs: TIME_BUDGET_MS,
-      scanPayments: createBillPaidScanner({ ...chain, lookbackLedgers }),
+      scanPages: createBillPaidScanner({ ...chain, lookbackLedgers }),
       verifyOnchainPayment: createOnchainVerifier(chain),
     });
 }

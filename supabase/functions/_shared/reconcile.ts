@@ -4,20 +4,28 @@
 // it. If the tab dies after the payment, money has moved and nobody has told
 // us. This job asks the chain instead:
 //
-//   1. Scan the router's recent BillPaid events and confirm any that belong
-//      to an order still in `quote`.
-//   2. Resume orders left in `funded` by a crash, re-checking the payment on
+//   1. Resume orders left in `funded` by a crash, re-checking the payment on
 //      record first.
+//   2. Read the router's BillPaid events from where the last run ended, and
+//      confirm any that belong to an order still in `quote`.
 //   3. Report orders stuck in `paying`. Never touch them: the biller may
 //      already have been paid, so both re-paying and auto-failing could lose
 //      real money. A person has to look.
+//
+// Events are handled a page at a time, and the position is saved after each
+// page. order_refs are free to make up, so anyone can flood the router with
+// cheap payments: that may delay a real one behind them, never hide it.
+//
+// The position only moves past a page when every payment on it has been
+// dealt with for good - settled, failed, or recorded as a finding - because
+// nothing before the position is ever read again.
 //
 // Safe to run at the same time as the API and as itself: it uses the same
 // confirmPayment(), whose conditional UPDATEs let exactly one worker through.
 import type { PaymentOrder } from "./api-handler.ts";
 import { confirmPayment, type ConfirmPaymentDeps } from "./payment-check.ts";
 import { type OnchainPayment, orderRefToHex } from "./payment-event-indexer.ts";
-import { type BillPaidScan, OnchainVerificationError } from "./stellar-rpc.ts";
+import { type BillPaidPage, OnchainVerificationError } from "./stellar-rpc.ts";
 
 /** After this long, `paying` means a crash, not work in progress. */
 const STUCK_PAYING_MS = 10 * 60 * 1000;
@@ -49,7 +57,9 @@ export interface ReconcileDeps extends ConfirmPaymentDeps {
   /** Stop starting new work after this long, so the platform never kills
    * the run in the middle of a settlement. */
   timeBudgetMs: number;
-  scanPayments(): Promise<BillPaidScan>;
+  loadCursor(): Promise<string | null>;
+  saveCursor(cursor: string): Promise<void>;
+  scanPages(savedCursor: string | null): AsyncIterable<BillPaidPage>;
   verifyOnchainPayment(txHash: string, orderRefHex: string): Promise<OnchainPayment>;
   getOrdersByRefs(orderRefHexes: string[]): Promise<PaymentOrder[]>;
   listFundedOrders(updatedBefore: Date): Promise<PaymentOrder[]>;
@@ -79,7 +89,8 @@ export interface OperatorItem {
 
 export interface ReconcileSummary {
   /**
-   * incomplete   - something in `errors` stopped part of the run.
+   * incomplete   - errors, or not enough time: part of the work is left for
+   *                the next run. Fine once, a problem if it keeps happening.
    * needs_person - the run finished, and there is money a person must look
    *                at: from this run, or still open from an earlier one.
    * clean        - the run finished and nothing is waiting.
@@ -88,7 +99,16 @@ export interface ReconcileSummary {
   /** Unresolved findings, failed orders (refund owed) and stuck orders, from
    * this run and every earlier one. null if they could not be counted. */
   openIssues: number | null;
-  scan: Omit<BillPaidScan, "payments" | "error"> & { payments: number };
+  scan: {
+    pages: number;
+    payments: number;
+    fromLedger: number | null;
+    tip: number | null;
+    /** false: there is more to read, which the next run will continue with. */
+    reachedTip: boolean;
+    malformed: number;
+    malformedTxHashes: string[];
+  };
   settled: number;
   refundOwed: number;
   alreadyRecorded: number;
@@ -108,14 +128,21 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileSummary> {
   const startedAt = deps.now().getTime();
-  const outOfTime = () => deps.now().getTime() - startedAt > deps.timeBudgetMs;
+  const spent = (fraction: number) => deps.now().getTime() - startedAt > deps.timeBudgetMs * fraction;
   const ago = (ms: number) => new Date(startedAt - ms);
 
-  const { payments, error: scanError, ...scan } = await deps.scanPayments();
   const summary: ReconcileSummary = {
     status: "clean",
     openIssues: null,
-    scan: { ...scan, payments: payments.length },
+    scan: {
+      pages: 0,
+      payments: 0,
+      fromLedger: null,
+      tip: null,
+      reachedTip: false,
+      malformed: 0,
+      malformedTxHashes: [],
+    },
     settled: 0,
     refundOwed: 0,
     alreadyRecorded: 0,
@@ -126,7 +153,9 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     needsOperator: [],
     errors: [],
   };
-  if (scanError) summary.errors.push(`scan: ${scanError}`);
+  /** Orders that hit an error this run. A later payment must not be tried on
+   * one of these: the earlier payment comes first, next time. */
+  const interrupted = new Set<string>();
 
   async function find(kind: PaymentFinding["kind"], order: PaymentOrder, group: OnchainPayment[], reason: string) {
     const { txHash, payer, token } = group[0];
@@ -142,36 +171,62 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     });
   }
 
-  async function confirm(order: PaymentOrder, payment: OnchainPayment): Promise<"done" | "rejected"> {
+  /** Compares a payment with the one already on record for its order. */
+  async function compareWithRecorded(order: PaymentOrder, known: string | null, group: OnchainPayment[]) {
+    if (known === group[0].txHash) summary.alreadyRecorded++;
+    else await find("duplicate_payment", order, group, `order already funded by ${known}`);
+  }
+
+  /** true once the payment is this order's payment on record. */
+  async function confirm(order: PaymentOrder, payment: OnchainPayment): Promise<boolean> {
     const result = await confirmPayment(order, payment, deps);
     switch (result.outcome) {
       case "settled":
         summary.settled++;
-        return "done";
+        return true;
       case "refund_owed":
         summary.refundOwed++;
-        return "done";
-      case "raced":
-        summary.raced++;
-        return "done";
+        return true;
       case "rejected":
         await find("rejected_payment", order, [payment], result.code);
-        return "rejected";
+        return false;
+      case "raced": {
+        // Someone else moved the order. Usually with this same payment; if
+        // with another one, this payment is money owed back.
+        summary.raced++;
+        const [fresh] = await deps.getOrdersByRefs([order.orderRefHex]);
+        if (!fresh?.onchainTxHash) throw new Error("lost a race, but the order has no payment on record");
+        if (fresh.onchainTxHash === payment.txHash) return true;
+        await compareWithRecorded(fresh, fresh.onchainTxHash, [payment]);
+        return false;
+      }
     }
   }
 
-  // --- 1. payments the API never heard about ------------------------------
-  try {
+  /** false if anything on the page still has to be done. Never throws. */
+  async function handlePage(payments: OnchainPayment[]): Promise<boolean> {
+    let complete = true;
+
     // Grouped the way the API sees them: (transaction, order_ref).
     const groups = new Map<string, OnchainPayment[]>();
     for (const p of payments) {
       const key = `${p.txHash}:${orderRefToHex(p.orderRef)}`;
-      groups.set(key, [...(groups.get(key) ?? []), p]);
+      const group = groups.get(key);
+      if (group) group.push(p);
+      else groups.set(key, [p]);
     }
-    const refs = [...new Set(payments.map((p) => orderRefToHex(p.orderRef)))];
-    const orders = new Map((await deps.getOrdersByRefs(refs)).map((o) => [o.orderRefHex, o]));
-    /** order id -> the tx recorded for it, before or during this run. */
-    const recorded = new Map<string, string | null>();
+
+    let orders: Map<string, PaymentOrder>;
+    try {
+      const refs = [...new Set(payments.map((p) => orderRefToHex(p.orderRef)))];
+      orders = new Map((await deps.getOrdersByRefs(refs)).map((o) => [o.orderRefHex, o]));
+    } catch (err) {
+      summary.errors.push(`looking up orders: ${message(err)}`);
+      return false;
+    }
+    /** order id -> tx recorded while handling this page, when `orders` was
+     * already read. */
+    const recorded = new Map<string, string>();
 
     for (const group of groups.values()) {
       const payment = group[0];
@@ -184,35 +239,35 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
         summary.foreignPayments++;
         continue;
       }
-      if (outOfTime()) {
+      if (interrupted.has(order.id) || spent(1)) {
         summary.deferred++;
+        complete = false;
         continue;
       }
       try {
         if (order.status !== "quote" || recorded.has(order.id)) {
-          const known = recorded.get(order.id) ?? order.onchainTxHash;
-          if (known === payment.txHash) summary.alreadyRecorded++;
-          else await find("duplicate_payment", order, group, `order already funded by ${known}`);
-          continue;
-        }
-        if (group.length > 1) {
+          await compareWithRecorded(order, recorded.get(order.id) ?? order.onchainTxHash, group);
+        } else if (group.length > 1) {
           const parts = group.map((p) => `${p.amountStroops} of ${p.token}`).join(", ");
           await find("ambiguous_payment", order, group, `paid ${group.length} times in one transaction: ${parts}`);
-          continue;
+        } else if (await confirm(order, payment)) {
+          recorded.set(order.id, payment.txHash);
         }
-        if (await confirm(order, payment) === "done") recorded.set(order.id, payment.txHash);
       } catch (err) {
         summary.errors.push(`order ${order.id}: ${message(err)}`);
+        interrupted.add(order.id);
+        complete = false;
       }
     }
-  } catch (err) {
-    summary.errors.push(`matching payments: ${message(err)}`);
+    return complete;
   }
 
-  // --- 2. funded, then interrupted ------------------------------------------
+  // --- 1. funded, then interrupted -------------------------------------------
+  // First, and on half the budget at most, so that neither this nor a flood
+  // of events in the scan can starve the other.
   try {
     for (const order of await deps.listFundedOrders(ago(FUNDED_RESUME_AFTER_MS))) {
-      if (outOfTime()) {
+      if (spent(0.5)) {
         summary.deferred++;
         continue;
       }
@@ -236,7 +291,38 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     summary.errors.push(`resuming funded orders: ${message(err)}`);
   }
 
-  // --- 3. paying for too long: report only ----------------------------------
+  // --- 2. payments the API never heard about ---------------------------------
+  try {
+    let canAdvance = true;
+    for await (const page of deps.scanPages(await deps.loadCursor())) {
+      summary.scan.pages++;
+      summary.scan.payments += page.payments.length;
+      summary.scan.fromLedger ??= page.fromLedger;
+      summary.scan.tip = page.tip;
+      summary.scan.malformed += page.malformedTxHashes.length;
+      summary.scan.malformedTxHashes.push(
+        ...page.malformedTxHashes.slice(0, 20 - summary.scan.malformedTxHashes.length),
+      );
+      if (page.missedLedgers) {
+        const { from, to } = page.missedLedgers;
+        summary.errors.push(
+          `the RPC no longer has ledgers ${from}-${to}, which were never scanned: check them in a block explorer`,
+        );
+      }
+
+      // After an incomplete page, keep helping later orders, but leave the
+      // position where it is so the next run comes back to that page.
+      if (!(await handlePage(page.payments))) canAdvance = false;
+      if (canAdvance && page.resumeCursor) await deps.saveCursor(page.resumeCursor);
+
+      summary.scan.reachedTip = page.atTip;
+      if (spent(1)) break;
+    }
+  } catch (err) {
+    summary.errors.push(`scan: ${message(err)}`);
+  }
+
+  // --- 3. paying for too long: report only -----------------------------------
   try {
     for (const order of await deps.listStuckPaying(ago(STUCK_PAYING_MS))) {
       summary.needsOperator.push({
@@ -256,7 +342,7 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     summary.errors.push(`counting open issues: ${message(err)}`);
   }
 
-  if (summary.errors.length > 0) summary.status = "incomplete";
+  if (summary.errors.length > 0 || summary.deferred > 0 || !summary.scan.reachedTip) summary.status = "incomplete";
   else if (summary.openIssues !== 0 || summary.needsOperator.length > 0 || summary.scan.malformed > 0) {
     summary.status = "needs_person";
   }
