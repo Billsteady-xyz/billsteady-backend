@@ -30,6 +30,20 @@ export interface StuckOrder {
   onchainTxHash: string | null;
 }
 
+/** A payment by the order's own wallet that must not be acted on without a
+ * person. Stored (migration 0011), because a report that only exists in an
+ * HTTP response is forgotten as soon as the scan moves on. */
+export interface PaymentFinding {
+  kind: "rejected_payment" | "duplicate_payment" | "ambiguous_payment";
+  orderId: string;
+  txHash: string;
+  payer: string;
+  /** The token and amount that actually moved. */
+  token: string;
+  amountStroops: bigint;
+  reason: string;
+}
+
 export interface ReconcileDeps extends ConfirmPaymentDeps {
   now(): Date;
   /** Stop starting new work after this long, so the platform never kills
@@ -40,6 +54,10 @@ export interface ReconcileDeps extends ConfirmPaymentDeps {
   getOrdersByRefs(orderRefHexes: string[]): Promise<PaymentOrder[]>;
   listFundedOrders(updatedBefore: Date): Promise<PaymentOrder[]>;
   listStuckPaying(updatedBefore: Date): Promise<StuckOrder[]>;
+  /** Idempotent, and never touches a finding that already exists. */
+  recordFinding(finding: PaymentFinding): Promise<void>;
+  /** Everything in the open_payment_issues view, from any run. */
+  countOpenIssues(): Promise<number>;
 }
 
 export interface OperatorItem {
@@ -60,8 +78,16 @@ export interface OperatorItem {
 }
 
 export interface ReconcileSummary {
-  /** false when anything in `errors` means this run was incomplete. */
-  ok: boolean;
+  /**
+   * incomplete   - something in `errors` stopped part of the run.
+   * needs_person - the run finished, and there is money a person must look
+   *                at: from this run, or still open from an earlier one.
+   * clean        - the run finished and nothing is waiting.
+   */
+  status: "clean" | "needs_person" | "incomplete";
+  /** Unresolved findings, failed orders (refund owed) and stuck orders, from
+   * this run and every earlier one. null if they could not be counted. */
+  openIssues: number | null;
   scan: Omit<BillPaidScan, "payments" | "error"> & { payments: number };
   settled: number;
   refundOwed: number;
@@ -87,7 +113,8 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
 
   const { payments, error: scanError, ...scan } = await deps.scanPayments();
   const summary: ReconcileSummary = {
-    ok: true,
+    status: "clean",
+    openIssues: null,
     scan: { ...scan, payments: payments.length },
     settled: 0,
     refundOwed: 0,
@@ -100,6 +127,20 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     errors: [],
   };
   if (scanError) summary.errors.push(`scan: ${scanError}`);
+
+  async function find(kind: PaymentFinding["kind"], order: PaymentOrder, group: OnchainPayment[], reason: string) {
+    const { txHash, payer, token } = group[0];
+    summary.needsOperator.push({ kind, orderId: order.id, txHash, detail: reason });
+    await deps.recordFinding({
+      kind,
+      orderId: order.id,
+      txHash,
+      payer,
+      token,
+      amountStroops: group.reduce((sum, p) => sum + p.amountStroops, 0n),
+      reason,
+    });
+  }
 
   async function confirm(order: PaymentOrder, payment: OnchainPayment): Promise<"done" | "rejected"> {
     const result = await confirmPayment(order, payment, deps);
@@ -114,12 +155,7 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
         summary.raced++;
         return "done";
       case "rejected":
-        summary.needsOperator.push({
-          kind: "rejected_payment",
-          orderId: order.id,
-          txHash: payment.txHash,
-          detail: result.code,
-        });
+        await find("rejected_payment", order, [payment], result.code);
         return "rejected";
     }
   }
@@ -148,33 +184,22 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
         summary.foreignPayments++;
         continue;
       }
-      if (order.status !== "quote" || recorded.has(order.id)) {
-        const known = recorded.get(order.id) ?? order.onchainTxHash;
-        if (known === payment.txHash) summary.alreadyRecorded++;
-        else {
-          summary.needsOperator.push({
-            kind: "duplicate_payment",
-            orderId: order.id,
-            txHash: payment.txHash,
-            detail: `order already funded by ${known}`,
-          });
-        }
-        continue;
-      }
-      if (group.length > 1) {
-        summary.needsOperator.push({
-          kind: "ambiguous_payment",
-          orderId: order.id,
-          txHash: payment.txHash,
-          detail: `${group.length} payments for this order in one transaction`,
-        });
-        continue;
-      }
       if (outOfTime()) {
         summary.deferred++;
         continue;
       }
       try {
+        if (order.status !== "quote" || recorded.has(order.id)) {
+          const known = recorded.get(order.id) ?? order.onchainTxHash;
+          if (known === payment.txHash) summary.alreadyRecorded++;
+          else await find("duplicate_payment", order, group, `order already funded by ${known}`);
+          continue;
+        }
+        if (group.length > 1) {
+          const parts = group.map((p) => `${p.amountStroops} of ${p.token}`).join(", ");
+          await find("ambiguous_payment", order, group, `paid ${group.length} times in one transaction: ${parts}`);
+          continue;
+        }
         if (await confirm(order, payment) === "done") recorded.set(order.id, payment.txHash);
       } catch (err) {
         summary.errors.push(`order ${order.id}: ${message(err)}`);
@@ -225,6 +250,15 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     summary.errors.push(`listing stuck orders: ${message(err)}`);
   }
 
-  summary.ok = summary.errors.length === 0;
+  try {
+    summary.openIssues = await deps.countOpenIssues();
+  } catch (err) {
+    summary.errors.push(`counting open issues: ${message(err)}`);
+  }
+
+  if (summary.errors.length > 0) summary.status = "incomplete";
+  else if (summary.openIssues !== 0 || summary.needsOperator.length > 0 || summary.scan.malformed > 0) {
+    summary.status = "needs_person";
+  }
   return summary;
 }

@@ -3,7 +3,7 @@ import type { PaymentOrder } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
 import { LATE_PAYMENT_REASON } from "./payment-check.ts";
-import { reconcilePayments, type ReconcileDeps } from "./reconcile.ts";
+import { type PaymentFinding, reconcilePayments, type ReconcileDeps } from "./reconcile.ts";
 import { type BillPaidScan, OnchainVerificationError } from "./stellar-rpc.ts";
 
 const PAYER = "GPAYER";
@@ -57,6 +57,7 @@ interface World {
 
 function world(w: World) {
   const billerCalls: string[] = [];
+  const findings = new Map<string, PaymentFinding>();
   const find = (id: string) => w.orders.find((o) => o.id === id)!;
   // Mirrors the real store: a conditional UPDATE that loses throws.
   const move = (id: string, from: string, to: PaymentOrder["status"], patch: Partial<PaymentOrder> = {}) => {
@@ -83,6 +84,13 @@ function world(w: World) {
     getOrdersByRefs: (refs) =>
       Promise.resolve(w.orders.filter((o) => refs.includes(o.orderRefHex)).map((o) => ({ ...o }))),
     listFundedOrders: () => Promise.resolve(w.orders.filter((o) => o.status === "funded").map((o) => ({ ...o }))),
+    recordFinding: (f) => {
+      const key = `${f.orderId}/${f.txHash}/${f.kind}`;
+      if (!findings.has(key)) findings.set(key, f);
+      return Promise.resolve();
+    },
+    countOpenIssues: () =>
+      Promise.resolve(findings.size + w.orders.filter((o) => o.status === "failed").length + (w.stuck?.length ?? 0)),
     listStuckPaying: () => Promise.resolve(w.stuck ?? []),
     verifyOnchainPayment: (hash) => {
       const hit = w.onRpc?.get(hash);
@@ -104,7 +112,7 @@ function world(w: World) {
       markOrderFailed: (id, reason) => move(id, "paying", "failed", { failureReason: reason }),
     },
   };
-  return { deps, billerCalls, find };
+  return { deps, billerCalls, find, findings };
 }
 
 Deno.test("reconcile: a paid quote nobody confirmed is settled, with its tx hash recorded", async () => {
@@ -113,7 +121,8 @@ Deno.test("reconcile: a paid quote nobody confirmed is settled, with its tx hash
   assertEquals(w.find("order-1").status, "paid");
   assertEquals(w.find("order-1").onchainTxHash, tx(1));
   assertEquals(summary.settled, 1);
-  assertEquals(summary.ok, true);
+  assertEquals(summary.status, "clean");
+  assertEquals(summary.openIssues, 0);
   assertEquals(summary.needsOperator, []);
 });
 
@@ -239,7 +248,7 @@ Deno.test("reconcile: one order blowing up does not stop the others", async () =
     id === "order-1" ? Promise.reject(new Error("db down")) : real(id, h);
   const summary = await reconcilePayments(w.deps);
   assertEquals(w.find("order-2").status, "paid");
-  assertEquals(summary.ok, false);
+  assertEquals(summary.status, "incomplete");
   assert(summary.errors[0].includes("order-1"));
 });
 
@@ -252,13 +261,13 @@ Deno.test("reconcile: a scan that failed part way still handles what it saw, and
   });
   const summary = await reconcilePayments(w.deps);
   assertEquals([w.find("order-1").status, w.find("order-2").status], ["paid", "paid"]);
-  assertEquals(summary.ok, false);
+  assertEquals(summary.status, "incomplete");
 });
 
 Deno.test("reconcile: events for unknown orders are counted, not errors", async () => {
   const summary = await reconcilePayments(world({ orders: [], payments: [paid(9)] }).deps);
   assertEquals(summary.unknownOrders, 1);
-  assertEquals(summary.ok, true);
+  assertEquals(summary.status, "clean");
 });
 
 Deno.test("reconcile: stops starting new settlements once its time budget is spent", async () => {
@@ -288,4 +297,43 @@ Deno.test("reconcile: a late second payment cannot fail an order whose first pay
   assertEquals(w.find("order-1").status, "funded");
   assertEquals(w.find("order-1").onchainTxHash, tx(1));
   assertEquals(w.billerCalls, []);
+});
+
+Deno.test("reconcile: rejected, duplicate and ambiguous payments are recorded once, with what actually moved", async () => {
+  const w = world({
+    orders: [order(1), order(2), order(3)],
+    payments: [paid(1, 1, { amountStroops: 7n }), paid(2, 2), paid(2, 3), paid(3, 4), paid(3, 4)],
+  });
+  const first = await reconcilePayments(w.deps);
+  await reconcilePayments(w.deps);
+  assertEquals([...w.findings.values()].map((f) => [f.kind, f.orderId, f.txHash, f.amountStroops, f.token, f.payer]), [
+    ["rejected_payment", "order-1", tx(1), 7n, "CXLM", PAYER],
+    ["duplicate_payment", "order-2", tx(3), 100n, "CXLM", PAYER],
+    ["ambiguous_payment", "order-3", tx(4), 200n, "CXLM", PAYER],
+  ]);
+  assertEquals(first.status, "needs_person");
+  assertEquals(first.openIssues, 3);
+});
+
+Deno.test("reconcile: old open issues keep a run from being clean even when it finds nothing new", async () => {
+  const w = world({ orders: [order(1, { status: "failed", onchainTxHash: tx(1) })] });
+  const summary = await reconcilePayments(w.deps);
+  assertEquals([summary.status, summary.openIssues, summary.needsOperator.length], ["needs_person", 1, 0]);
+});
+
+Deno.test("reconcile: failing to record or count issues makes the run incomplete, never clean", async () => {
+  const w = world({ orders: [order(1)], payments: [paid(1, 1, { amountStroops: 7n })] });
+  w.deps.recordFinding = () => Promise.reject(new Error("db down"));
+  assertEquals((await reconcilePayments(w.deps)).status, "incomplete");
+
+  const c = world({ orders: [] });
+  c.deps.countOpenIssues = () => Promise.reject(new Error("db down"));
+  const summary = await reconcilePayments(c.deps);
+  assertEquals([summary.status, summary.openIssues], ["incomplete", null]);
+});
+
+Deno.test("reconcile: a stranger's payment is never recorded, or anyone could fill the table", async () => {
+  const w = world({ orders: [order(1)], payments: [paid(1, 1, { payer: "GSTRANGER" })] });
+  await reconcilePayments(w.deps);
+  assertEquals(w.findings.size, 0);
 });

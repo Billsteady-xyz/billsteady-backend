@@ -37,8 +37,8 @@ function fakeClient(responses: Partial<Record<RecordedCall["method"], Responder>
       calls.push(call);
       return ((await responses.update?.(call)) ?? []) as T[];
     },
-    rpc() {
-      throw new Error("not used");
+    rpc<T>(fn: string) {
+      return Promise.resolve((fn === "count_open_payment_issues" ? 3 : null) as T);
     },
   };
 
@@ -339,4 +339,31 @@ Deno.test("reconcile store: funded and stuck-paying lists filter by status and a
   assertEquals(calls[0].params.order, "updated_at.asc");
   assertEquals(calls[1].params.updated_at, "lt.2026-11-11T11:50:00.000Z");
   assertEquals(stuck, [{ id: "x", updatedAt: "2026-11-11T10:00:00Z", onchainTxHash: "h" }]);
+});
+
+Deno.test("reconcile store: a finding is inserted once and never overwrites the existing row", async () => {
+  const { client, calls } = fakeClient();
+  const store = createReconcileStore(client);
+  await store.recordFinding({
+    kind: "duplicate_payment",
+    orderId: "o",
+    txHash: "ab",
+    payer: "G",
+    token: "C",
+    amountStroops: 12345678901234567890n,
+    reason: "r",
+  });
+  assertEquals(calls[0].table, "payment_findings");
+  assertEquals(calls[0].params.onConflict, "order_id,tx_hash,kind");
+  assertEquals(calls[0].params.resolution, "ignore-duplicates");
+  assertEquals(calls[0].body, {
+    kind: "duplicate_payment",
+    order_id: "o",
+    tx_hash: "ab",
+    payer: "G",
+    token: "C",
+    amount_stroops: "12345678901234567890",
+    reason: "r",
+  });
+  assertEquals(await store.countOpenIssues(), 3);
 });

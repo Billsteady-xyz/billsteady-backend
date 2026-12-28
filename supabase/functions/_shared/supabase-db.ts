@@ -315,7 +315,7 @@ const RECONCILE_LIST_LIMIT = 500;
 
 export function createReconcileStore(
   client: PostgrestClient,
-): Pick<ReconcileDeps, "getOrdersByRefs" | "listFundedOrders" | "listStuckPaying"> {
+): Pick<ReconcileDeps, "getOrdersByRefs" | "listFundedOrders" | "listStuckPaying" | "recordFinding" | "countOpenIssues"> {
   return {
     async getOrdersByRefs(refs) {
       const orders: PaymentOrder[] = [];
@@ -338,6 +338,25 @@ export function createReconcileStore(
         limit: RECONCILE_LIST_LIMIT,
       });
       return rows.map(toPaymentOrder);
+    },
+
+    async recordFinding(f) {
+      // ignore-duplicates: a finding someone already resolved stays resolved.
+      await client.insert("payment_findings", {
+        kind: f.kind,
+        order_id: f.orderId,
+        tx_hash: f.txHash,
+        payer: f.payer,
+        token: f.token,
+        amount_stroops: f.amountStroops.toString(),
+        reason: f.reason,
+      }, { onConflict: "order_id,tx_hash,kind", resolution: "ignore-duplicates" });
+    },
+
+    async countOpenIssues() {
+      const count = await client.rpc<unknown>("count_open_payment_issues", {});
+      if (typeof count !== "number") throw new Error("unexpected count_open_payment_issues result");
+      return count;
     },
 
     async listStuckPaying(updatedBefore) {

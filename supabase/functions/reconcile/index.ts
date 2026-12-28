@@ -52,9 +52,9 @@ export async function handleReconcileRequest(
   try {
     const summary = await deps.run();
     const line = `reconcile: ${JSON.stringify(summary)}`;
-    if (summary.ok && summary.needsOperator.length === 0 && summary.scan?.malformed === 0) console.log(line);
+    if (summary.status === "clean") console.log(line);
     else console.error(line);
-    return Response.json(summary, { status: summary.ok ? 200 : 500 });
+    return Response.json(summary, { status: summary.status === "incomplete" ? 500 : 200 });
   } catch (err) {
     console.error("reconcile: run failed", err instanceof Error ? err.message : err);
     return Response.json({ error: "reconcile failed", code: "internal" }, { status: 500 });

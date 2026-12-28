@@ -3,7 +3,7 @@ import { handleReconcileRequest } from "./index.ts";
 import type { ReconcileSummary } from "../_shared/reconcile.ts";
 
 const SECRET = "s".repeat(40);
-const summary = { ok: true, needsOperator: [], errors: [] } as unknown as ReconcileSummary;
+const summary = { status: "clean", needsOperator: [], errors: [] } as unknown as ReconcileSummary;
 
 function setup(secret: string | undefined, result: ReconcileSummary | Error = summary) {
   let runs = 0;
@@ -25,7 +25,7 @@ Deno.test("reconcile endpoint: runs for the right secret", async () => {
   const s = setup(SECRET);
   const res = await s.call(post(`Bearer ${SECRET}`));
   assertEquals(res.status, 200);
-  assertEquals((await res.json()).ok, true);
+  assertEquals((await res.json()).status, "clean");
   assertEquals(s.runs(), 1);
 });
 
@@ -56,9 +56,17 @@ Deno.test("reconcile endpoint: POST only", async () => {
 });
 
 Deno.test("reconcile endpoint: a run with errors, or a crash, is a 500 so the scheduler can see it", async () => {
-  const partial = setup(SECRET, { ...summary, ok: false, errors: ["scan: boom"] });
+  const partial = setup(SECRET, { ...summary, status: "incomplete", errors: ["scan: boom"] });
   const res = await partial.call(post(`Bearer ${SECRET}`));
   assertEquals(res.status, 500);
   assertEquals((await res.json()).errors, ["scan: boom"]);
   assertEquals((await setup(SECRET, new Error("secret detail")).call(post(`Bearer ${SECRET}`))).status, 500);
+});
+
+Deno.test("reconcile endpoint: a finished run that needs a person is a 200 that says so", async () => {
+  const s = setup(SECRET, { ...summary, status: "needs_person", openIssues: 2 });
+  const res = await s.call(post(`Bearer ${SECRET}`));
+  assertEquals(res.status, 200);
+  const body = await res.json();
+  assertEquals([body.status, body.openIssues], ["needs_person", 2]);
 });
