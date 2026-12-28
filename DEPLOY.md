@@ -25,12 +25,12 @@ supabase link --project-ref <your-project-ref>
 supabase db push --remote   # CLI v3 targets the local stack without --remote
 ```
 
-This applies the ten migrations (`supabase/migrations/0001..0010`) and
+This applies the twelve migrations (`supabase/migrations/0001..0012`) and
 their RLS policies.
 
 **Always push migrations before deploying functions.** `sep10-auth` calls a
 function that 0010 creates: deployed without it, nobody can sign in. 0009
-and 0010 only add tables and functions, so the previously deployed code
+to 0012 only add tables, a view and functions, so the previously deployed code
 keeps working while you do this, and redeploying the old functions is a safe
 rollback.
 
@@ -75,7 +75,7 @@ a deployed function; they are only needed when running locally. `XLM_TOKEN_ADDRE
 and `USDC_TOKEN_ADDRESS` are optional — both have verified testnet defaults.
 Two more are optional: `MAX_ORDER_AMOUNT_KOBO` (default `10000000`, 100,000
 naira per order) and `RECONCILE_LOOKBACK_LEDGERS` (default `17280`, about a
-day). `reconcile` refuses to run (503) unless `RECONCILE_SECRET` is at least
+day, used only when there is no saved position). `reconcile` refuses to run (503) unless `RECONCILE_SECRET` is at least
 32 characters. `reconcile` and `api` read the same `ROUTER_CONTRACT_ID`,
 token addresses and `BILLSTEADY_DEMO_MODE`.
 `SEP10_WEB_AUTH_DOMAIN` must be the *deployed* web origin, not `localhost`.
@@ -110,32 +110,78 @@ Check that it works, not just that it is scheduled (`cron.job_run_details`
 only shows that the request was sent):
 
 ```sql
-select created, status_code, content from net._http_response order by created desc limit 5;
+select created, status_code, content::jsonb ->> 'status' as status,
+       content::jsonb ->> 'openIssues' as open_issues
+from net._http_response order by created desc limit 5;
 ```
 
-`200` is a clean run, `500` a run with entries in `errors`, `503` means the
-secret is missing. To stop it: `select cron.unschedule('reconcile-payments');`.
+**A `200` does not mean nothing is wrong.** Read `status`:
 
-### What needs a person
+| HTTP | `status` | meaning |
+| --- | --- | --- |
+| 200 | `clean` | Finished, and nothing is waiting |
+| 200 | `needs_person` | Finished, but `openIssues` payments wait on someone, from this run or an earlier one |
+| 500 | `incomplete` | Something failed or time ran out. The next run continues from there. Look at `errors` if it repeats |
+| 503 | none | `RECONCILE_SECRET` is missing or too short |
 
-`needsOperator` in the response (also in the function's logs) lists what the
-job will not decide by itself. Entries repeat on every run until resolved or
-out of the window.
+To stop it: `select cron.unschedule('reconcile-payments');`.
+
+### Refunds owed and other open issues
+
+Someone must check this list every day. Nothing sends an alert yet.
+
+```sql
+-- refunds owed
+select * from public.open_payment_issues where kind <> 'stuck_paying' order by since;
+
+-- crashed while paying the biller: check with the biller FIRST
+select * from public.open_payment_issues where kind = 'stuck_paying' order by since;
+```
 
 | kind | meaning | what to do |
 | --- | --- | --- |
-| `stuck_paying` | In `paying` for over 10 minutes: something crashed around the biller payment | Look the order up with the biller **first**. Never re-pay or fail it blind. If the payment was also later than `expires_at` + 5 minutes, the biller was never called |
-| `rejected_payment` | The order's own wallet paid the wrong amount, asset or biller | Refund the payer. The order stays `quote` |
-| `duplicate_payment` | A second payment for an order that already had one | Refund the second transaction |
-| `ambiguous_payment` | One transaction paid the same order twice | Settle or refund by hand |
-| `unverifiable_funded` | `funded`, but the RPC no longer has the transaction | Check it on a block explorer, then settle or refund by hand |
+| `failed_order` | The user paid, the biller was not paid | Refund `payer` |
+| `duplicate_payment` | A second payment for an order that already had one | Refund this transaction |
+| `rejected_payment` | The order's own wallet paid the wrong amount, asset or biller | Refund this transaction |
+| `ambiguous_payment` | One transaction paid the same order more than once | Refund it, or settle by hand and refund the extra |
+| `stuck_paying` | In `paying` for over 10 minutes | Never re-pay or fail it blind. If the transaction closed more than 5 minutes after `expires_at`, the biller was never called |
 
-Also look at any run where `scan.malformed` is not 0 (a payment event this
-code could not read) or `scan.truncated` stays `true`.
+`amount_stroops` is what moved, except for `failed_order`, where it is the
+quoted amount and the user may have sent more. Check `tx_hash` in a block
+explorer before refunding.
 
-The RPC only keeps about seven days of events. If the schedule was down for
-more than a day, raise `RECONCILE_LOOKBACK_LEDGERS` (120960 is seven days)
-for one run.
+Once the money is returned, close the issue. A finding:
+
+```sql
+update public.payment_findings set resolved_at = now()
+where order_id = '<order_id>' and tx_hash = '<tx_hash>' and resolved_at is null;
+```
+
+A failed order:
+
+```sql
+update public.payment_orders set status = 'refunded'
+where id = '<order_id>' and status = 'failed';
+```
+
+Two things are only in the response and the function's logs, not in that
+list: `unverifiable_funded` (a `funded` order whose transaction the RPC no
+longer has; repeated on every run) and `scan.malformed` (a payment event this
+code could not read; reported once).
+
+### Where it reads from
+
+Each run continues where the last one ended (`public.reconcile_state`). The
+RPC keeps about seven days of events: if the schedule is down for longer, the
+next run says in `errors` which ledgers were lost.
+
+To rescan, delete the row. The next run then reads the last
+`RECONCILE_LOOKBACK_LEDGERS` (120960 is about seven days). Rescanning is
+always safe: nothing is paid or recorded twice.
+
+```sql
+delete from public.reconcile_state;
+```
 
 ## 5. Point the web app at it
 
@@ -156,12 +202,13 @@ defaults and only need setting for a non-default deployment.
 Sign in once, then:
 
 ```sql
-select bucket_key, hits from public.rate_limits where bucket_key like 'sep10:%';
+select bucket_key, hits from public.rate_limits where bucket_key like 'sep10:get:%';
 ```
 
-The key should hold your own public IP. If it says `sep10:unknown` or an
-address that is not yours, the proxy headers are not what
-`_shared/rate-limit.ts` expects and all users may be sharing one allowance.
+The key should hold your own public IP. If it holds another address, the
+proxy headers are not what `_shared/rate-limit.ts` expects and users may be
+sharing one allowance. If there is no row and the function's logs say "no
+client IP", the IP limits are off.
 
 ## 7. Try it
 

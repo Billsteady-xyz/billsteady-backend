@@ -146,7 +146,8 @@ Beyond the per-route codes:
 
 - `429 rate_limited`, with `Retry-After` in seconds (readable cross-origin).
   Per user per minute: 120 confirmations, 120 reads, 20 verifications, 20 new
-  orders. `sep10-auth`: 120 requests per minute per client IP.
+  orders. `sep10-auth`, per minute: 10 valid sign-ins per account; 120 failed
+  sign-ins and 600 challenge requests per client IP.
 - `413 body_too_large`: over 4 KB on `api`, 16 KB on `sep10-auth`.
 - `400 invalid_request`: among others, `customerRef` over 40 characters or
   outside `A-Z a-z 0-9 space + . / _ -`, `idempotencyKey` over 128 or outside
@@ -163,15 +164,16 @@ biller is not paid, and `failureReason` tells the user a refund is owed.
 ### The `reconcile` function
 
 `POST` with `Authorization: Bearer <RECONCILE_SECRET>`, run on a schedule. It
-scans the router's recent `BillPaid` events and confirms payments the browser
-never reported, resumes orders left in `funded`, and reports (never touches)
-orders stuck in `paying`. See [DEPLOY.md](DEPLOY.md) for scheduling and what
+reads the router's `BillPaid` events from where the last run ended and confirms
+payments the browser never reported, resumes orders left in `funded`, records
+payments that need a refund, and reports (never touches) orders stuck in
+`paying`. The response's `status` is `clean`, `needs_person` or `incomplete`. See [DEPLOY.md](DEPLOY.md) for scheduling and what
 to do with its report.
 
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All ten migrations and all six RLS/schema test files in
+work here. All twelve migrations and all eight RLS/schema test files in
 `supabase/tests/` were run
 together, in sequence, for real, against a throwaway native PostgreSQL 15
 cluster with a stand-in `auth` schema/roles —
@@ -199,7 +201,7 @@ local Postgres (those extensions aren't installable without Docker) — moot
 now, since `0004_pivot.sql` drops the `reminders` table those statements
 were scheduling against anyway.
 
-The Deno suite is now 191 tests (`deno test --allow-net --allow-env
+The Deno suite is now 216 tests (`deno test --allow-net --allow-env
 supabase/functions/`) and covers the HTTP routes, the store's conditional
 transitions and idempotent replay, RPC decoding against
 soroban-sdk-encoded events, SEP-10 (including CORS preflight), and the

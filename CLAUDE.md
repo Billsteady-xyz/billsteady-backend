@@ -53,12 +53,13 @@ This repo is one of four:
 ## Current phase
 `0005_billers_and_quotes.sql` + `0006_user_scoped_idempotency.sql` +
 `0007_onchain_tx_hash_unique.sql` + `0008_onchain_tx_hash_nonunique.sql` +
-`0009_rate_limits.sql` + `0010_sep10_single_use_challenges.sql`, the
+`0009_rate_limits.sql` + `0010_sep10_single_use_challenges.sql` +
+`0011_payment_findings.sql` + `0012_reconcile_state.sql`, the
 `api` Edge Function (HTTP routes + PostgREST store + Stellar RPC verifier),
 SEP-10 login wiring, VTpass bill verification and the contract event
-indexer/orchestration are written and tested (191 Deno tests). Schema + RLS
+indexer/orchestration are written and tested (216 Deno tests). Schema + RLS
 verified against a throwaway native Postgres cluster (no Docker on this
-machine): all ten migrations and six RLS/schema test files run together.
+machine): all twelve migrations and eight RLS/schema test files run together.
 
 Both HTTP functions answer CORS preflight (without it a deployed browser
 never sends the signed SEP-10 POST), every outbound fetch has a timeout,
@@ -71,6 +72,12 @@ confirmed and resumes `funded` orders; it only reports orders stuck in
 the one place that decides settle / refund / reject. Quote expiry is judged
 by ledger close time plus a 5 minute grace. Stellar RPC's getEvents returns
 empty pages before the tip: page by cursor, never stop at an empty page.
+Its position is saved after each page and nothing before it is read again, so
+never let it pass a payment that is not settled, failed or recorded in
+`payment_findings`.
+
+New tables: revoke `service_role` too, then grant exactly what is used, so
+the SQL tests prove the grants (the test stub grants broad defaults).
 
 Settlement is deliberately incomplete: with `BILLSTEADY_DEMO_MODE=true`,
 verify/pay are stubs; otherwise verification is real but payment settlement

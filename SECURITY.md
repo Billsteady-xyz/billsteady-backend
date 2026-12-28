@@ -26,8 +26,13 @@ file describes the security model and how to report a problem.
 - **Late payments are never settled.** A payment whose ledger closed more
   than 5 minutes after the quote expired is recorded and marked as refund
   owed; the biller is not called.
-- **Rate limits** are per user on `api` and per client IP on `sep10-auth`.
-  They fail open and the IP can be forged if Cloudflare's header is missing,
+- **An order is only ever judged by the payment recorded on it.** A second
+  payment cannot change its outcome; it is recorded as a refund owed.
+- **Payments that need a person are stored** (`payment_findings`), and the
+  service role can add them but not change or delete them.
+- **Rate limits** are per user on `api`. On `sep10-auth`, valid sign-ins are
+  limited per account, and only failures and challenge requests per IP, so
+  one device cannot block others on a shared mobile address. They fail open and the IP can be forged if Cloudflare's header is missing,
   so they are a brake on abuse, not an access control.
 - **`reconcile` needs its own secret**, compared in constant time, and
   refuses to run without one.
@@ -38,7 +43,7 @@ file describes the security model and how to report a problem.
 
 ## Status (honest)
 
-191 Deno tests pass against in-memory fakes; the schema and RLS were run
+216 Deno tests pass against in-memory fakes; the schema and RLS were run
 against a throwaway native Postgres cluster. Nothing has been exercised
 against a live Supabase project, and the self-issued session JWT has not
 been confirmed against a real PostgREST gateway. There is no VTpass sandbox
