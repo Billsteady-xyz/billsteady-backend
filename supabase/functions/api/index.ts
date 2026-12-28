@@ -28,6 +28,8 @@ import {
   type Biller,
   type BillVerification,
   ApiError,
+  DEFAULT_MAX_ORDER_AMOUNT_KOBO,
+  MIN_ORDER_AMOUNT_KOBO,
   handleApiRequest,
 } from "../_shared/api-handler.ts";
 import { envFlag, positiveIntEnv, requireEnv } from "../_shared/env.ts";
@@ -36,12 +38,27 @@ import { fetchNgnRates } from "../_shared/rates.ts";
 import { createRateLimiter } from "../_shared/rate-limit.ts";
 import { createApiStore } from "../_shared/supabase-db.ts";
 import { createPostgrestClient } from "../_shared/supabase-rest.ts";
-import { createOnchainVerifier, OnchainVerificationError } from "../_shared/stellar-rpc.ts";
+import { createOnchainVerifier, type OnchainVerificationCode, OnchainVerificationError } from "../_shared/stellar-rpc.ts";
 import { createVtpassClient } from "../_shared/vtpass.ts";
 
 const DEFAULT_QUOTE_TTL_SECONDS = 600;
+/** Shown to someone who has just paid, so each one says what to do next. */
+const VERIFICATION_MESSAGES: Record<OnchainVerificationCode, string> = {
+  rpc_error: "We could not reach the Stellar network to check your payment. Please try again in a moment.",
+  tx_not_found: "We cannot see that payment on the Stellar network yet. Please wait a few seconds and try again.",
+  tx_failed: "That transaction did not go through on the Stellar network, so no bill was paid.",
+  event_not_found: "That transaction is not a BillSteady payment.",
+  order_ref_not_found: "That transaction did not pay for this order.",
+  ambiguous_event: "That transaction paid for this order more than once. Please contact support.",
+};
+
 export function buildDeps(): ApiDeps {
   const demoMode = envFlag("BILLSTEADY_DEMO_MODE");
+
+  const maxOrderAmountKobo = positiveIntEnv("MAX_ORDER_AMOUNT_KOBO", DEFAULT_MAX_ORDER_AMOUNT_KOBO);
+  if (maxOrderAmountKobo < MIN_ORDER_AMOUNT_KOBO) {
+    throw new Error(`MAX_ORDER_AMOUNT_KOBO must be at least ${MIN_ORDER_AMOUNT_KOBO}`);
+  }
 
   const client = createPostgrestClient({
     url: requireEnv("SUPABASE_URL"),
@@ -85,6 +102,7 @@ export function buildDeps(): ApiDeps {
     rateLimit: createRateLimiter(client),
     now: () => new Date(),
     quoteTtlSeconds: positiveIntEnv("QUOTE_TTL_SECONDS", DEFAULT_QUOTE_TTL_SECONDS),
+    maxOrderAmountKobo,
     generateOrderRef: () => crypto.getRandomValues(new Uint8Array(32)),
     verifyBillerCustomer,
     getRates: () => fetchNgnRates(),
@@ -94,7 +112,8 @@ export function buildDeps(): ApiDeps {
         return await verifyOnchain(txHash, expectedOrderRefHex);
       } catch (err) {
         if (err instanceof OnchainVerificationError) {
-          throw new ApiError(400, err.message, "onchain_verification_failed");
+          console.error(`api: could not verify ${txHash}: ${err.code}: ${err.message}`);
+          throw new ApiError(400, VERIFICATION_MESSAGES[err.code], "onchain_verification_failed");
         }
         throw err;
       }

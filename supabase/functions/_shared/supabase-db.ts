@@ -277,7 +277,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
           // Not the idempotency key that collided - the only other UNIQUE
           // on this insert is order_ref, which is generated randomly. Treat
           // it as a conflict rather than retrying silently.
-          throw new ApiError(409, "order reference collision, please retry", "conflict");
+          throw new ApiError(409, "We could not create this payment. Please try again.", "conflict");
         }
         assertSameTerms(existing, input);
         return { order: existing, created: false };
@@ -363,6 +363,6 @@ function assertSameTerms(existing: PaymentOrder, input: CreateOrderInput): void 
     existing.assetCode === input.assetCode &&
     existing.stellarAddress === input.stellarAddress;
   if (!same) {
-    throw new ApiError(409, "idempotency key reused with different terms", "idempotency_conflict");
+    throw new ApiError(409, "The details of this payment changed. Please start again to get a new price.", "idempotency_conflict");
   }
 }

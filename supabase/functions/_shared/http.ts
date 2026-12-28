@@ -26,3 +26,23 @@ export function tooManyRequests(retryAfterSeconds: number): Response {
     { "Retry-After": String(retryAfterSeconds) },
   );
 }
+
+/** The body as text, or null once it passes `maxBytes`. Counts bytes as they
+ * arrive: Content-Length can be absent or wrong. */
+export async function readBoundedText(req: Request, maxBytes: number): Promise<string | null> {
+  if (!req.body) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of req.body) {
+    size += chunk.byteLength;
+    if (size > maxBytes) return null; // leaving the loop cancels the stream
+    chunks.push(chunk);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}

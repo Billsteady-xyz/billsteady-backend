@@ -19,7 +19,7 @@
 // access goes through `ApiDeps`, so the whole thing is testable with
 // in-memory fakes (see api-handler.test.ts). The real wiring lives in
 // supabase/functions/api/index.ts.
-import { CORS_HEADERS, json, tooManyRequests } from "./http.ts";
+import { CORS_HEADERS, json, readBoundedText, tooManyRequests } from "./http.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
 import type { OrchestrationDeps } from "./payment-orchestration.ts";
 import { confirmPayment } from "./payment-check.ts";
@@ -105,6 +105,7 @@ export interface ApiDeps extends ApiStore {
   rateLimit: RateLimiter;
   now: () => Date;
   quoteTtlSeconds: number;
+  maxOrderAmountKobo: number;
   generateOrderRef: () => Uint8Array;
   verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification>;
   getRates(): Promise<NgnRates>;
@@ -149,11 +150,31 @@ export function routePath(pathname: string): string {
   return pathname;
 }
 
+// --- input bounds ----------------------------------------------------------
+// Error text here reaches the user as written (the web app shows it), so it
+// says what to do in plain words.
+
+/** Every valid body is under 500 bytes. */
+const MAX_BODY_BYTES = 4_096;
+/** 50 naira. Below this the fees outweigh the bill. */
+export const MIN_ORDER_AMOUNT_KOBO = 5_000;
+/** 100,000 naira: above any ordinary utility bill, and the most one order can
+ * lose while the contract is unaudited. MAX_ORDER_AMOUNT_KOBO overrides it. */
+export const DEFAULT_MAX_ORDER_AMOUNT_KOBO = 10_000_000;
+/** Meter, phone, smartcard and candidate numbers, with the separators people
+ * type. ASCII only, and at least one letter or digit. */
+const CUSTOMER_REF_RE = /^(?=.*[A-Za-z0-9])[A-Za-z0-9 +./_-]{1,40}$/;
+/** The web app sends a UUID. */
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
 async function readJson(req: Request): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
-    body = await req.json();
-  } catch {
+    const text = await readBoundedText(req, MAX_BODY_BYTES);
+    if (text === null) throw new ApiError(413, "That request is too large.", "body_too_large");
+    body = JSON.parse(text);
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
     throw new ApiError(400, "invalid JSON body", "invalid_json");
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -170,10 +191,45 @@ function requireString(body: Record<string, unknown>, field: string): string {
   return value.trim();
 }
 
-function requirePositiveInt(body: Record<string, unknown>, field: string): number {
-  const value = body[field];
+function requireCustomerRef(body: Record<string, unknown>): string {
+  const value = typeof body.customerRef === "string" ? body.customerRef.trim() : "";
+  if (!value) {
+    throw new ApiError(400, "Enter the customer number for this bill.", "invalid_request");
+  }
+  if (!CUSTOMER_REF_RE.test(value)) {
+    throw new ApiError(
+      400,
+      "That customer number does not look right. Use up to 40 letters and numbers, as printed on your bill.",
+      "invalid_request",
+    );
+  }
+  return value;
+}
+
+function requireIdempotencyKey(body: Record<string, unknown>): string {
+  const value = requireString(body, "idempotencyKey");
+  if (!IDEMPOTENCY_KEY_RE.test(value)) {
+    throw new ApiError(400, "idempotencyKey must be 1-128 letters, digits, or . _ : -", "invalid_request");
+  }
+  return value;
+}
+
+/** For display only, e.g. "₦100,000":
+ * the comparison itself is on integer kobo. */
+function naira(kobo: number): string {
+  return `₦${(kobo / 100).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+}
+
+function requireAmountKobo(body: Record<string, unknown>, maxKobo: number): number {
+  const value = body.amountKobo;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new ApiError(400, `${field} must be a positive integer`, "invalid_request");
+    throw new ApiError(400, "Enter the amount you want to pay, in naira.", "invalid_request");
+  }
+  if (value < MIN_ORDER_AMOUNT_KOBO) {
+    throw new ApiError(400, `The smallest amount you can pay is ${naira(MIN_ORDER_AMOUNT_KOBO)}.`, "invalid_request");
+  }
+  if (value > maxKobo) {
+    throw new ApiError(400, `The most you can pay at once is ${naira(maxKobo)}.`, "invalid_request");
   }
   return value;
 }
@@ -212,7 +268,7 @@ async function authenticate(req: Request, secret: string, expectedIssuer: string
   if (!token) throw new ApiError(401, "missing bearer token", "unauthorized");
 
   const result = await verifySessionJwt(token, secret, expectedIssuer);
-  if (!result.ok) throw new ApiError(401, "invalid or expired session", "unauthorized");
+  if (!result.ok) throw new ApiError(401, "Your session has ended. Please sign in again.", "unauthorized");
   return { userId: result.claims.sub, stellarAddress: result.claims.stellar_address };
 }
 
@@ -274,9 +330,9 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     if (req.method === "POST" && segments.length === 2 && segments[0] === "bills" && segments[1] === "verify") {
       const body = await readJson(req);
       const serviceId = requireString(body, "billerId");
-      const customerRef = requireString(body, "customerRef");
+      const customerRef = requireCustomerRef(body);
       const biller = await deps.getBillerByServiceId(serviceId);
-      if (!biller) throw new ApiError(404, "unknown biller", "unknown_biller");
+      if (!biller) throw new ApiError(404, "We do not support that biller.", "unknown_biller");
 
       const verification = await deps.verifyBillerCustomer(biller, customerRef);
       return json(
@@ -296,8 +352,8 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     if (req.method === "POST" && segments.length === 1 && segments[0] === "payment-orders") {
       const body = await readJson(req);
       const serviceId = requireString(body, "billerId");
-      const customerRef = requireString(body, "customerRef");
-      const amountKobo = requirePositiveInt(body, "amountKobo");
+      const customerRef = requireCustomerRef(body);
+      const amountKobo = requireAmountKobo(body, deps.maxOrderAmountKobo);
       const assetCode = requireAsset(body);
       const stellarAddress = requireStellarAddress(body, "stellarAddress");
       // The session was issued only after the wallet signed a challenge, so
@@ -305,12 +361,12 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       // here would let an order be funded by a wallet its creator does not
       // control, and then settled for a biller of the creator's choosing.
       if (stellarAddress !== user.stellarAddress) {
-        throw new ApiError(400, "stellarAddress does not match the signed-in wallet", "address_mismatch");
+        throw new ApiError(400, "This wallet is not the one you signed in with. Sign in again with the wallet you want to pay from.", "address_mismatch");
       }
-      const idempotencyKey = requireString(body, "idempotencyKey");
+      const idempotencyKey = requireIdempotencyKey(body);
 
       const biller = await deps.getBillerByServiceId(serviceId);
-      if (!biller) throw new ApiError(404, "unknown biller", "unknown_biller");
+      if (!biller) throw new ApiError(404, "We do not support that biller.", "unknown_biller");
 
       const rates = await deps.getRates();
       const rateNgnPerAsset = assetCode === "XLM" ? rates.xlmToNgn : rates.usdcToNgn;
@@ -359,7 +415,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       }
 
       const order = await deps.getOrderForUser(orderId, user.userId);
-      if (!order) throw new ApiError(404, "order not found", "not_found");
+      if (!order) throw new ApiError(404, "We could not find that payment.", "not_found");
 
       // Idempotent short-circuit for orders that are already settled or
       // refunded. "quote" and "funded" both proceed: "funded" is the resume
@@ -402,6 +458,6 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     }
     // Never echo internal/database detail to the client.
     console.error("api: unhandled error", err instanceof Error ? err.message : err);
-    return json({ error: "internal error", code: "internal" }, 500);
+    return json({ error: "Something went wrong on our side. Please try again in a moment.", code: "internal" }, 500);
   }
 }

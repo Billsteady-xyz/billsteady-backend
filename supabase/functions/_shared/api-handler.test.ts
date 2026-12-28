@@ -107,6 +107,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     jwtIssuer: "billsteady-test",
     now: () => now,
     quoteTtlSeconds: opts.quoteTtlSeconds ?? 600,
+    maxOrderAmountKobo: 10_000_000,
     expectedTokenAddress: (assetCode) => (assetCode === "XLM" ? XLM_TOKEN : USDC_TOKEN),
     // Unique per call, like the real crypto.getRandomValues-based generator -
     // two orders must never share an order_ref (the DB enforces UNIQUE too).
@@ -425,7 +426,7 @@ Deno.test("POST /payment-orders: reusing a key with different terms is a 409", a
       body: {
         billerId: "ikeja-electric",
         customerRef: "04521",
-        amountKobo: 999,
+        amountKobo: 1850001,
         assetCode: "USDC",
         stellarAddress: USER_A.address,
         idempotencyKey: "same-key",
@@ -823,4 +824,92 @@ Deno.test("rate limit: preflights and unauthenticated requests never touch the l
   await handleApiRequest(apiRequest("OPTIONS", "/billers"), deps);
   await handleApiRequest(apiRequest("GET", "/billers"), deps);
   assertEquals(state.limited, []);
+});
+
+async function postOrder(deps: ApiDeps, patch: Record<string, unknown>): Promise<Response> {
+  return await handleApiRequest(
+    apiRequest("POST", "/payment-orders", {
+      token: await tokenFor(USER_A),
+      body: {
+        billerId: "ikeja-electric",
+        customerRef: "04521",
+        amountKobo: 1850000,
+        assetCode: "USDC",
+        stellarAddress: USER_A.address,
+        idempotencyKey: crypto.randomUUID(),
+        ...patch,
+      },
+    }),
+    deps,
+  );
+}
+
+Deno.test("bounds: amounts outside the minimum and maximum are refused in naira", async () => {
+  const { deps } = fakeDeps();
+  assertEquals((await postOrder(deps, { amountKobo: 5_000 })).status, 201);
+  assertEquals((await postOrder(deps, { amountKobo: 10_000_000 })).status, 201);
+
+  const low = await postOrder(deps, { amountKobo: 4_999 });
+  assertEquals(low.status, 400);
+  assertEquals(await low.json(), { error: "The smallest amount you can pay is ₦50.", code: "invalid_request" });
+  const high = await postOrder(deps, { amountKobo: 10_000_001 });
+  assertEquals(high.status, 400);
+  assertEquals(await high.json(), { error: "The most you can pay at once is ₦100,000.", code: "invalid_request" });
+  assertEquals((await postOrder(deps, { amountKobo: Number.MAX_SAFE_INTEGER })).status, 400);
+});
+
+Deno.test("bounds: customerRef accepts real-world formats and refuses the rest, on both routes", async () => {
+  const { deps } = fakeDeps();
+  const verify = async (customerRef: string) =>
+    (await handleApiRequest(
+      apiRequest("POST", "/bills/verify", {
+        token: await tokenFor(USER_A),
+        body: { billerId: "mtn", customerRef },
+      }),
+      deps,
+    )).status;
+  for (const ok of ["04521", "+234 801 234 5678", "0101-1602-14529", "WAEC/2026/001", " 45012345678 "]) {
+    assertEquals([await verify(ok), (await postOrder(deps, { customerRef: ok })).status], [200, 201], ok);
+  }
+  for (const bad of ["1".repeat(41), "<script>", "0452\n1", "0452\u0000", "٠٤٥٢١", "a;b", "---"]) {
+    assertEquals([await verify(bad), (await postOrder(deps, { customerRef: bad })).status], [400, 400], bad);
+  }
+});
+
+Deno.test("bounds: idempotencyKey is limited in length and characters", async () => {
+  const { deps } = fakeDeps();
+  assertEquals((await postOrder(deps, { idempotencyKey: "k".repeat(128) })).status, 201);
+  for (const bad of ["k".repeat(129), "a b", "a,b", "clé"]) {
+    assertEquals((await postOrder(deps, { idempotencyKey: bad })).status, 400, bad);
+  }
+});
+
+Deno.test("bounds: an oversized body is a 413, whether or not it declares its length", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const big = JSON.stringify({ billerId: "mtn", customerRef: "0801", junk: "x".repeat(10_000) });
+  const url = "http://localhost/functions/v1/api/bills/verify";
+  const headers = { authorization: `Bearer ${token}` };
+  const streamed = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(big));
+      c.close();
+    },
+  });
+  for (const body of [big, streamed]) {
+    const res = await handleApiRequest(new Request(url, { method: "POST", headers, body }), deps);
+    assertEquals(res.status, 413);
+    assertEquals((await res.json()).code, "body_too_large");
+  }
+});
+
+Deno.test("an unexpected failure says so plainly and leaks nothing", async () => {
+  const { deps } = fakeDeps();
+  deps.listBillers = () => Promise.reject(new Error("password authentication failed for user postgres"));
+  const res = await handleApiRequest(apiRequest("GET", "/billers", { token: await tokenFor(USER_A) }), deps);
+  assertEquals(res.status, 500);
+  assertEquals(await res.json(), {
+    error: "Something went wrong on our side. Please try again in a moment.",
+    code: "internal",
+  });
 });
