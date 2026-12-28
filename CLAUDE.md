@@ -57,7 +57,7 @@ This repo is one of four:
 `0011_payment_findings.sql` + `0012_reconcile_state.sql`, the
 `api` Edge Function (HTTP routes + PostgREST store + Stellar RPC verifier),
 SEP-10 login wiring, VTpass bill verification and the contract event
-indexer/orchestration are written and tested (228 Deno tests). Schema + RLS
+indexer/orchestration are written and tested (229 Deno tests). Schema + RLS
 verified against a throwaway native Postgres cluster (no Docker on this
 machine): all twelve migrations and eight RLS/schema test files run together.
 

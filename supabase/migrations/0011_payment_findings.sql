@@ -53,7 +53,8 @@ create table public.scan_gaps (
   tx_hashes text[] not null default '{}' check (cardinality(tx_hashes) <= 5),
   first_seen_at timestamptz not null default now(),
   resolved_at timestamptz,
-  constraint scan_gaps_unique unique (router_contract_id, kind, from_ledger, to_ledger)
+  -- tx_hashes too: two pages can each hold unreadable events of one ledger.
+  constraint scan_gaps_unique unique (router_contract_id, kind, from_ledger, to_ledger, tx_hashes)
 );
 
 alter table public.scan_gaps enable row level security;

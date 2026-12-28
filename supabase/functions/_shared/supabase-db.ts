@@ -402,7 +402,7 @@ export function createReconcileStore(
         to_ledger: gap.toLedger,
         event_count: gap.eventCount,
         tx_hashes: gap.txHashes,
-      }, { onConflict: "router_contract_id,kind,from_ledger,to_ledger", resolution: "ignore-duplicates" });
+      }, { onConflict: "router_contract_id,kind,from_ledger,to_ledger,tx_hashes", resolution: "ignore-duplicates" });
     },
 
     async countOpenIssues() {

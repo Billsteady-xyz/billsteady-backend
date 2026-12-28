@@ -66,7 +66,7 @@ begin
   for i in 1..2 loop
     insert into public.scan_gaps (router_contract_id, kind, from_ledger, to_ledger, event_count, tx_hashes)
     values ('CR', 'malformed_events', 5, 7, 40, '{aa,bb}'), ('CR', 'missed_ledgers', 1, 4, null, '{}')
-    on conflict (router_contract_id, kind, from_ledger, to_ledger) do nothing;
+    on conflict (router_contract_id, kind, from_ledger, to_ledger, tx_hashes) do nothing;
   end loop;
   if public.count_open_payment_issues() <> 4 then
     raise exception 'two scan gaps must add two open issues, saw %', public.count_open_payment_issues();
@@ -82,6 +82,17 @@ begin
   end;
 end $$;
 reset role;
+
+-- A second page can hold other unreadable events of the very same ledgers.
+insert into public.scan_gaps (router_contract_id, kind, from_ledger, to_ledger, event_count, tx_hashes)
+values ('CR', 'malformed_events', 5, 7, 1, '{cc}')
+on conflict (router_contract_id, kind, from_ledger, to_ledger, tx_hashes) do nothing;
+do $$
+begin
+  if (select count(*) from public.scan_gaps where kind = 'malformed_events') <> 2 then
+    raise exception 'unreadable events of a second page were dropped';
+  end if;
+end $$;
 update public.scan_gaps set resolved_at = now();
 
 -- An operator resolves it; reconcile seeing the payment again changes nothing.

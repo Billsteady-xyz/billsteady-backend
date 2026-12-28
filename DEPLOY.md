@@ -157,10 +157,18 @@ quoted amount and the user may have sent more. Check `tx_hash` in a block
 explorer before refunding.
 
 A payment with a finding is never settled, even after the finding is resolved,
-because it may already have been refunded. The user sees "our team is checking
-it" (`payment_under_review`). To settle one instead, make sure it was **not**
-refunded, delete its row from `payment_findings`, then rescan (below) or let the
-user confirm again.
+because it may already have been refunded. If the user confirms it again they get
+the original reason (such as `underpaid`), or, if it would now pass, "our team is
+checking it" (`payment_under_review`).
+
+You can only settle one instead when the reason no longer applies, for example
+after correcting a wrong token address. Make sure it was **not** refunded, delete
+its row from `payment_findings`, then rescan (below) or let the user confirm
+again. An underpaid, ambiguous or duplicate payment just gets its finding back.
+
+Changing a token address: unschedule `reconcile` first, deploy `api` and
+`reconcile` together, then schedule it again. While the two disagree, one could
+record a refund for a payment the other settles.
 
 Once the money is returned, close the issue. A finding:
 
@@ -176,7 +184,9 @@ update public.payment_orders set status = 'refunded'
 where id = '<order_id>' and status = 'failed';
 ```
 
-A scan gap, once you have looked at those ledgers:
+A scan gap, once you have looked at those ledgers (if `reconcile` was stuck, one
+outage can leave several `missed_ledgers` rows with the same start; the widest
+covers the rest):
 
 ```sql
 update public.scan_gaps set resolved_at = now()

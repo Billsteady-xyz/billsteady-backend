@@ -95,3 +95,9 @@ Deno.test("orderRefToHex / orderRefFromHex round-trip", () => {
   const ref = validOrderRef();
   assertEquals(orderRefFromHex(orderRefToHex(ref)), ref);
 });
+
+Deno.test("parseBillPaidEvent: a contract wallet's payment is readable, so strangers can't fill the list of unreadable events", () => {
+  const parsed = parseBillPaidEvent(validEvent({ topic: ["bill_paid", "CCONTRACTWALLET", "ikeja_electric"] }));
+  assertEquals(parsed?.payer, "CCONTRACTWALLET");
+  assertEquals(parseBillPaidEvent(validEvent({ topic: ["bill_paid", "XNOTANADDRESS", "ikeja_electric"] })), null);
+});

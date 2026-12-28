@@ -401,7 +401,7 @@ Deno.test("reconcile store: a scan gap is inserted once per router and range", a
     txHashes: ["ab"],
   });
   assertEquals(calls[0].table, "scan_gaps");
-  assertEquals(calls[0].params.onConflict, "router_contract_id,kind,from_ledger,to_ledger");
+  assertEquals(calls[0].params.onConflict, "router_contract_id,kind,from_ledger,to_ledger,tx_hashes");
   assertEquals(calls[0].params.resolution, "ignore-duplicates");
   assertEquals(calls[0].body, {
     router_contract_id: "CROUTER",
