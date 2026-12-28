@@ -289,6 +289,9 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
       const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
         select: ORDER_COLUMNS,
         user_id: `eq.${userId}`,
+        // Prices that were only looked at are not payments. Left in, fifty of
+        // them would push a paid bill or an owed refund out of the list.
+        status: "neq.quote",
         order: "created_at.desc",
         limit,
       });

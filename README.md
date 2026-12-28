@@ -136,7 +136,7 @@ blocked before it is ever sent.
 | GET | `/billers` | — | Catalogue (needs a session, like every route): `serviceId` (VTpass), `onchainBillerId` (Symbol), category, display name, customer-ref label, demo amount |
 | POST | `/bills/verify` | `{ billerId, customerRef }` | VTpass verify; returns `customerName`, `amountKobo` (nullable when the payer chooses) |
 | POST | `/payment-orders` | `{ billerId, customerRef, amountKobo, assetCode, stellarAddress, idempotencyKey }` | Creates a quote. The server generates the rate, stroops, `orderRefHex` and expiry; replaying the key returns the same order |
-| GET | `/payment-orders` | — | The caller's 50 most recent orders |
+| GET | `/payment-orders` | — | The caller's 50 most recent payments (unpaid quotes are left out) |
 | POST | `/payment-orders/:id/onchain-confirmed` | `{ txHash }` | Verifies the on-chain event (payer, biller, order_ref, amount ≥ quote), marks funded, then settles |
 
 `assetAmountStroops` is a decimal string on the wire, never a JS number.

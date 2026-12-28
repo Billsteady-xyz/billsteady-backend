@@ -227,6 +227,7 @@ Deno.test("listOrders: only the caller's orders, newest first, capped", async ()
   assertEquals(calls[0].params.user_id, `eq.${USER_ID}`);
   assertEquals(calls[0].params.order, "created_at.desc");
   assertEquals(calls[0].params.limit, 50);
+  assertEquals(calls[0].params.status, "neq.quote", "unpaid quotes must not crowd out payments");
 });
 
 Deno.test("orchestration: getOrderByOrderRefHex returns the VTpass service id, not the on-chain id", async () => {
