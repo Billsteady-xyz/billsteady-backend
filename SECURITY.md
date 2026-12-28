@@ -43,7 +43,7 @@ file describes the security model and how to report a problem.
 
 ## Status (honest)
 
-216 Deno tests pass against in-memory fakes; the schema and RLS were run
+228 Deno tests pass against in-memory fakes; the schema and RLS were run
 against a throwaway native Postgres cluster. Nothing has been exercised
 against a live Supabase project, and the self-issued session JWT has not
 been confirmed against a real PostgREST gateway. There is no VTpass sandbox
