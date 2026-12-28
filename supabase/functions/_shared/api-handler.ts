@@ -19,10 +19,12 @@
 // access goes through `ApiDeps`, so the whole thing is testable with
 // in-memory fakes (see api-handler.test.ts). The real wiring lives in
 // supabase/functions/api/index.ts.
+import { CORS_HEADERS, json, tooManyRequests } from "./http.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
 import type { OrchestrationDeps } from "./payment-orchestration.ts";
 import { confirmPayment } from "./payment-check.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
+import type { RateLimiter } from "./rate-limit.ts";
 import { verifySessionJwt } from "./supabase-jwt.ts";
 import { koboToAssetStroops, type NgnRates } from "./rates.ts";
 
@@ -100,6 +102,7 @@ export interface ApiDeps extends ApiStore {
    * every request so a GoTrue-issued token signed with the same secret is
    * not accepted. */
   jwtIssuer: string;
+  rateLimit: RateLimiter;
   now: () => Date;
   quoteTtlSeconds: number;
   generateOrderRef: () => Uint8Array;
@@ -122,20 +125,6 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
-}
-
-const CORS_HEADERS: HeadersInit = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Max-Age": "86400",
-};
-
-function json(body: unknown, status: number): Response {
-  return new Response(
-    JSON.stringify(body, (_key, value) => (typeof value === "bigint" ? value.toString() : value)),
-    { status, headers: { "content-type": "application/json", ...CORS_HEADERS } },
-  );
 }
 
 /** BigInts are serialized as decimal strings, so `assetAmountStroops` is a
@@ -227,6 +216,30 @@ async function authenticate(req: Request, secret: string, expectedIssuer: string
   return { userId: result.claims.sub, stellarAddress: result.claims.stellar_address };
 }
 
+/**
+ * Requests per user per minute, counted separately for each group so heavy
+ * use of one route cannot starve another. Keyed by user id, which comes from
+ * the verified session and cannot be spoofed.
+ *
+ * `confirm` is generous on purpose: someone who has already paid and is
+ * retrying a flaky connection must not be locked out.
+ */
+const RATE_WINDOW_SECONDS = 60;
+const RATE_LIMITS = {
+  confirm: 120,
+  read: 120,
+  // Each of these costs a call to a third party (VTpass, CoinGecko).
+  verify: 20,
+  order: 20,
+} as const;
+
+function rateGroup(method: string, segments: string[]): keyof typeof RATE_LIMITS {
+  if (method !== "POST") return "read";
+  if (segments[2] === "onchain-confirmed") return "confirm";
+  if (segments[0] === "bills") return "verify";
+  return "order";
+}
+
 export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -236,6 +249,10 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     const user = await authenticate(req, deps.jwtSecret, deps.jwtIssuer);
     const url = new URL(req.url);
     const segments = routePath(url.pathname).split("/").filter(Boolean);
+
+    const group = rateGroup(req.method, segments);
+    const rate = await deps.rateLimit(`api:${group}:${user.userId}`, RATE_LIMITS[group], RATE_WINDOW_SECONDS);
+    if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
 
     // GET /billers
     if (req.method === "GET" && segments.length === 1 && segments[0] === "billers") {

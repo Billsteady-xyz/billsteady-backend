@@ -72,9 +72,13 @@ interface FakeState {
   idempotency: Map<string, { order: PaymentOrder; input: CreateOrderInput }>;
   events: Map<string, OnchainPayment>;
   calls: string[];
+  limited: string[];
+  hits: Map<string, number>;
 }
 
 interface FakeOptions {
+  /** Overrides every route's limit with a smaller one. */
+  maxHits?: number;
   billers?: Biller[];
   rates?: { xlmToNgn: number; usdcToNgn: number };
   now?: Date;
@@ -91,6 +95,8 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     idempotency: new Map(),
     events: opts.events ?? new Map(),
     calls: [],
+    limited: [],
+    hits: new Map(),
   };
   const billers = opts.billers ?? [IKEJA, MTN];
   const now = opts.now ?? new Date("2026-11-11T10:00:00.000Z");
@@ -105,6 +111,14 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     // Unique per call, like the real crypto.getRandomValues-based generator -
     // two orders must never share an order_ref (the DB enforces UNIQUE too).
     generateOrderRef: () => orderRef(++refCounter),
+    rateLimit: async (key, limit) => {
+      state.limited.push(key);
+      const hits = (state.hits.get(key) ?? 0) + 1;
+      state.hits.set(key, hits);
+      return hits <= Math.min(limit, opts.maxHits ?? Infinity)
+        ? { allowed: true, retryAfterSeconds: 0 }
+        : { allowed: false, retryAfterSeconds: 37 };
+    },
     listBillers: async () => billers,
     getBillerByServiceId: async (id) => billers.find((b) => b.serviceId === id) ?? null,
     verifyBillerCustomer: opts.verify ??
@@ -753,4 +767,60 @@ Deno.test("POST /:id/onchain-confirmed: a funded order resumes from its recorded
   const updated = await res.json();
   assertEquals(updated.status, "paid");
   assertEquals(updated.onchainTxHash, recorded);
+});
+
+Deno.test("rate limit: over the limit is a 429 the browser can read, and does no work", async () => {
+  const { deps, state } = fakeDeps({ maxHits: 1 });
+  const token = await tokenFor(USER_A);
+  await createOrderFor(deps, token);
+  const res = await handleApiRequest(
+    apiRequest("POST", "/payment-orders", { token, body: { billerId: "ikeja-electric" } }),
+    deps,
+  );
+  assertEquals(res.status, 429);
+  assertEquals((await res.json()).code, "rate_limited");
+  assertEquals(res.headers.get("retry-after"), "37");
+  assertEquals(res.headers.get("access-control-allow-origin"), "*");
+  assert(res.headers.get("access-control-expose-headers")?.toLowerCase().includes("retry-after"));
+  assertEquals(state.orders.length, 1);
+});
+
+Deno.test("rate limit: counted per user and per route group, so confirming is never starved", async () => {
+  const { deps } = fakeDeps({ maxHits: 1 });
+  const a = await tokenFor(USER_A);
+  const verify = (token: string) =>
+    handleApiRequest(
+      apiRequest("POST", "/bills/verify", { token, body: { billerId: "mtn", customerRef: "0801" } }),
+      deps,
+    ).then((r) => r.status);
+  assertEquals(await verify(a), 200);
+  assertEquals(await verify(a), 429);
+  assertEquals(await verify(await tokenFor(USER_B)), 200);
+
+  const order = await createOrderFor(deps, a);
+  const confirm = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token: a, body: { txHash: "nope" } }),
+    deps,
+  );
+  assertEquals(confirm.status, 400, "reached the handler, not the limiter");
+});
+
+Deno.test("rate limit: a paid user can retry confirmation many times a minute", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  for (let i = 0; i < 100; i++) {
+    const res = await handleApiRequest(
+      apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash: "cc".repeat(32) } }),
+      deps,
+    );
+    assertEquals((await res.json()).code, "onchain_verification_failed");
+  }
+});
+
+Deno.test("rate limit: preflights and unauthenticated requests never touch the limiter", async () => {
+  const { deps, state } = fakeDeps();
+  await handleApiRequest(apiRequest("OPTIONS", "/billers"), deps);
+  await handleApiRequest(apiRequest("GET", "/billers"), deps);
+  assertEquals(state.limited, []);
 });

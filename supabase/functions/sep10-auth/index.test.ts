@@ -16,6 +16,7 @@ function baseDeps(overrides: Partial<Deps> = {}): Deps {
     jwtIssuer: "billsteady-backend",
     jwtTtlSeconds: 3600,
     findOrCreateUserByStellarAddress: async (address) => ({ id: `user-for-${address}` }),
+    rateLimit: () => Promise.resolve({ allowed: true, retryAfterSeconds: 0 }),
     ...overrides,
   };
 }
@@ -119,4 +120,27 @@ Deno.test("error responses also carry CORS headers, so the browser can read them
 Deno.test("unsupported method returns 405", async () => {
   const res = await handleRequest(new Request("https://x/sep10-auth", { method: "DELETE" }), baseDeps());
   assertEquals(res.status, 405);
+});
+
+Deno.test("sign-in is rate limited per client IP, with a readable 429", async () => {
+  const keys: string[] = [];
+  const deps = baseDeps({
+    rateLimit: (key) => {
+      keys.push(key);
+      return Promise.resolve({ allowed: false, retryAfterSeconds: 12 });
+    },
+  });
+  for (const method of ["GET", "POST"]) {
+    const res = await handleRequest(
+      new Request("https://x/sep10-auth", { method, headers: { "cf-connecting-ip": "203.0.113.9" } }),
+      deps,
+    );
+    assertEquals(res.status, 429);
+    assertEquals(res.headers.get("retry-after"), "12");
+    assertEquals(res.headers.get("access-control-allow-origin"), "*");
+    assertEquals((await res.json()).code, "rate_limited");
+  }
+  assertEquals(keys, ["sep10:203.0.113.9", "sep10:203.0.113.9"]);
+  const preflight = await handleRequest(new Request("https://x/sep10-auth", { method: "OPTIONS" }), deps);
+  assertEquals(preflight.status, 204);
 });

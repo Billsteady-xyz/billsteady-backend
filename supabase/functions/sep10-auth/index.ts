@@ -4,6 +4,8 @@
 // self-issued JWT instead of a GoTrue session).
 import { Keypair } from "npm:@stellar/stellar-sdk@13";
 import { positiveIntEnv, requireEnv } from "../_shared/env.ts";
+import { CORS_HEADERS, json, tooManyRequests } from "../_shared/http.ts";
+import { clientIp, createRateLimiter, type RateLimiter } from "../_shared/rate-limit.ts";
 import { buildChallenge, verifyChallenge } from "../_shared/stellar-webauth.ts";
 import { issueSessionJwt } from "../_shared/supabase-jwt.ts";
 import { createPostgrestClient } from "../_shared/supabase-rest.ts";
@@ -17,25 +19,18 @@ export interface Deps {
   jwtSecret: string;
   jwtIssuer: string;
   jwtTtlSeconds: number;
+  rateLimit: RateLimiter;
   /** Looks up (or creates, on first login) the public.users row for this
    * stellar address, returning its id - the value issueSessionJwt puts in
    * the token's `sub` claim. */
   findOrCreateUserByStellarAddress: (stellarAddress: string) => Promise<{ id: string }>;
 }
 
-const CORS_HEADERS: HeadersInit = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Max-Age": "86400",
-};
-
-function json(body: unknown, status: number): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json", ...CORS_HEADERS },
-  });
-}
+/** Requests per client IP per minute. A sign-in takes two, so this is about
+ * 60 sign-ins. High because Nigerian mobile networks put many customers
+ * behind one shared address, and they must not lock each other out. */
+const SIGN_IN_LIMIT = 120;
+const SIGN_IN_WINDOW_SECONDS = 60;
 
 export async function handleRequest(req: Request, deps: Deps): Promise<Response> {
   // A cross-origin POST with Content-Type: application/json is preflighted.
@@ -45,6 +40,9 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
+
+  const rate = await deps.rateLimit(`sep10:${clientIp(req)}`, SIGN_IN_LIMIT, SIGN_IN_WINDOW_SECONDS);
+  if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
 
   const url = new URL(req.url);
 
@@ -119,6 +117,7 @@ if (import.meta.main) {
     jwtSecret: requireEnv("SESSION_JWT_SECRET"),
     jwtIssuer: Deno.env.get("SESSION_JWT_ISSUER") ?? "billsteady",
     jwtTtlSeconds: positiveIntEnv("SESSION_JWT_TTL_SECONDS", 3600),
+    rateLimit: createRateLimiter(client),
     findOrCreateUserByStellarAddress: (address) => users.findOrCreateUserByStellarAddress(address),
   };
 

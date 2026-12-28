@@ -33,6 +33,7 @@ import {
 import { envFlag, positiveIntEnv, requireEnv } from "../_shared/env.ts";
 import { createSettler, expectedTokenAddress, onchainConfig } from "../_shared/payment-runtime.ts";
 import { fetchNgnRates } from "../_shared/rates.ts";
+import { createRateLimiter } from "../_shared/rate-limit.ts";
 import { createApiStore } from "../_shared/supabase-db.ts";
 import { createPostgrestClient } from "../_shared/supabase-rest.ts";
 import { createOnchainVerifier, OnchainVerificationError } from "../_shared/stellar-rpc.ts";
@@ -81,6 +82,7 @@ export function buildDeps(): ApiDeps {
     ...store,
     jwtSecret: requireEnv("SESSION_JWT_SECRET"),
     jwtIssuer: Deno.env.get("SESSION_JWT_ISSUER") ?? "billsteady",
+    rateLimit: createRateLimiter(client),
     now: () => new Date(),
     quoteTtlSeconds: positiveIntEnv("QUOTE_TTL_SECONDS", DEFAULT_QUOTE_TTL_SECONDS),
     generateOrderRef: () => crypto.getRandomValues(new Uint8Array(32)),

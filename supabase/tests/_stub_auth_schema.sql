@@ -14,15 +14,11 @@
 -- Usage:
 --   createdb billsteady_test
 --   psql billsteady_test -f supabase/tests/_stub_auth_schema.sql
---   psql billsteady_test -f supabase/migrations/0001_core.sql
---   psql billsteady_test -f supabase/migrations/0002_reminders.sql
---   psql billsteady_test -f supabase/migrations/0003_payment_orders.sql
---   psql billsteady_test -f supabase/migrations/0004_pivot.sql
---   psql billsteady_test -f supabase/migrations/0005_billers_and_quotes.sql
---   psql billsteady_test -f supabase/tests/0001_core_rls_test.sql
---   psql billsteady_test -f supabase/tests/0003_payment_orders_test.sql
---   psql billsteady_test -f supabase/tests/0004_pivot_test.sql
---   psql billsteady_test -f supabase/tests/0005_billers_and_quotes_test.sql
+--   for f in supabase/migrations/*.sql; do psql billsteady_test -f "$f"; done
+--   for f in supabase/tests/0*.sql; do psql billsteady_test -v ON_ERROR_STOP=1 -f "$f"; done
+--
+-- 0002's pg_cron/pg_net statements fail here by design (not installable
+-- without Docker); everything after them must succeed.
 
 create schema if not exists auth;
 
@@ -69,3 +65,6 @@ alter default privileges in schema public grant select, insert, update, delete o
 alter default privileges in schema public grant usage, select on sequences to anon, authenticated;
 alter default privileges in schema public grant all on tables to service_role;
 alter default privileges in schema public grant all on sequences to service_role;
+-- Supabase also grants EXECUTE on new public functions to these roles by
+-- name. Mirrored so a test that a function is NOT callable means something.
+alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;

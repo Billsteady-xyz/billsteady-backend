@@ -15,6 +15,9 @@ Deno.test("upserts on stellar_address so a first-login race cannot create two us
     update() {
       throw new Error("not used");
     },
+    rpc() {
+      throw new Error("not used");
+    },
   };
 
   const store = createUserStore(client);
@@ -40,6 +43,9 @@ Deno.test("fails loudly if the upsert returns no row", async () => {
     },
     update() {
       return Promise.resolve([]);
+    },
+    rpc() {
+      throw new Error("not used");
     },
   };
 

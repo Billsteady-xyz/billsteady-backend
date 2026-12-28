@@ -37,6 +37,9 @@ function fakeClient(responses: Partial<Record<RecordedCall["method"], Responder>
       calls.push(call);
       return ((await responses.update?.(call)) ?? []) as T[];
     },
+    rpc() {
+      throw new Error("not used");
+    },
   };
 
   return { client, calls };
