@@ -80,7 +80,7 @@ export function buildDeps(): ApiDeps {
   async function verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification> {
     if (!vtpass) {
       return {
-        customerName: `Demo customer (${biller.displayName} stub)`,
+        customerName: "Test customer",
         amountKobo: biller.demoAmountKobo,
       };
     }
