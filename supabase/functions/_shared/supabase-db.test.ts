@@ -230,10 +230,11 @@ Deno.test("listOrders: only the caller's orders, newest first, capped", async ()
 });
 
 Deno.test("orchestration: getOrderByOrderRefHex returns the VTpass service id, not the on-chain id", async () => {
-  const { client, calls } = fakeClient({ select: () => [orderRow()] });
+  const { client, calls } = fakeClient({ select: () => [orderRow({ onchain_tx_hash: "ab".repeat(32) })] });
   const store = createApiStore(client, { payViaVtpass: NO_PAY });
 
   const row = await store.orchestration.getOrderByOrderRefHex("11".repeat(32));
+  assertEquals(row?.onchainTxHash, "ab".repeat(32));
   assertEquals(row?.billerId, "ikeja-electric");
   assertEquals(row?.assetAmountStroops, 123333334n);
   assertEquals(calls[0].params.order_ref_hex, `eq.${"11".repeat(32)}`);

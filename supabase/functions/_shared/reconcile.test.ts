@@ -275,3 +275,17 @@ Deno.test("reconcile: stops starting new settlements once its time budget is spe
   assertEquals(summary.deferred, 1);
   assertEquals(w.find("order-2").status, "quote");
 });
+
+Deno.test("reconcile: a late second payment cannot fail an order whose first payment was interrupted this run", async () => {
+  const w = world({
+    orders: [order(1)],
+    payments: [paid(1, 1), paid(1, 2, { ledgerClosedAt: new Date("2026-11-11T11:00:00.000Z") })],
+  });
+  const real = w.deps.orchestration.markOrderPaying;
+  let crashes = 1;
+  w.deps.orchestration.markOrderPaying = (id) => crashes-- > 0 ? Promise.reject(new Error("db down")) : real(id);
+  await reconcilePayments(w.deps);
+  assertEquals(w.find("order-1").status, "funded");
+  assertEquals(w.find("order-1").onchainTxHash, tx(1));
+  assertEquals(w.billerCalls, []);
+});

@@ -196,6 +196,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
           amountKobo: order.amountKobo,
           assetCode: order.assetCode,
           assetAmountStroops: order.assetAmountStroops,
+          onchainTxHash: order.onchainTxHash,
         };
       },
       async markOrderFunded(id: string, txHash: string) {
@@ -912,4 +913,34 @@ Deno.test("an unexpected failure says so plainly and leaks nothing", async () =>
     error: "Something went wrong on our side. Please try again in a moment.",
     code: "internal",
   });
+});
+
+Deno.test("POST /:id/onchain-confirmed: a late payment B cannot fail an order timely payment A just funded", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const { id, orderRefHex } = await createOrderFor(deps, token);
+  const row = state.orders.find((o) => o.id === id)!;
+  const a = "c1".repeat(32);
+  const b = "c2".repeat(32);
+  state.events.set(b, eventFor(orderRefHex, { ledgerClosedAt: new Date("2026-11-11T11:00:00.000Z") }));
+
+  // B's request reads the order as `quote`; A is recorded while B is still
+  // being verified on-chain.
+  const verify = deps.verifyOnchainPayment;
+  deps.getOrderForUser = () => Promise.resolve({ ...row });
+  deps.verifyOnchainPayment = async (hash, ref) => {
+    const payment = await verify(hash, ref);
+    row.status = "funded";
+    row.onchainTxHash = a;
+    return payment;
+  };
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${id}/onchain-confirmed`, { token, body: { txHash: b } }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  const updated = await res.json();
+  assertEquals([updated.status, updated.onchainTxHash], ["funded", a]);
+  assertEquals(state.calls, []);
 });

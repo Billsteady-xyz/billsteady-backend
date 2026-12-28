@@ -1,5 +1,6 @@
-import { assert, assertEquals } from "jsr:@std/assert@1";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { handleConfirmedOnchainPayment, type OrchestrationDeps, type PaymentOrderRow } from "./payment-orchestration.ts";
+import { OrderRaceError } from "./errors.ts";
 import type { BillPaidEvent } from "./payment-event-indexer.ts";
 
 function makeEvent(orderRef: Uint8Array): BillPaidEvent {
@@ -23,6 +24,7 @@ function quoteOrder(overrides: Partial<PaymentOrderRow> = {}): PaymentOrderRow {
     amountKobo: 1850000,
     assetCode: "USDC",
     assetAmountStroops: 12_333_334n,
+    onchainTxHash: null,
     ...overrides,
   };
 }
@@ -90,7 +92,7 @@ Deno.test("handleConfirmedOnchainPayment: an already-funded order resumes settle
   // A crash between markOrderFunded and settlement leaves the row "funded".
   // A redelivered event (client retry / RPC re-poll) must resume from here -
   // the one rule is that once funds land, we settle or refund.
-  const order = quoteOrder({ status: "funded" });
+  const order = quoteOrder({ status: "funded", onchainTxHash: "tx" });
   let markFundedCalled = false;
   const callLog: string[] = [];
 
@@ -188,4 +190,34 @@ Deno.test("handleConfirmedOnchainPayment: a VTpass failure marks the order faile
 
   const result = await handleConfirmedOnchainPayment(makeEvent(crypto.getRandomValues(new Uint8Array(32))), "tx", deps);
   assertEquals(result.ok, false);
+});
+
+Deno.test("handleConfirmedOnchainPayment: an order funded by one payment is never moved by another", async () => {
+  // Late payment B must not fail an order that timely payment A funded, and
+  // a timely B must not settle an order whose recorded payment A was late.
+  for (const onchainTxHash of ["tx-a", null]) {
+    for (const refundReason of ["late", undefined]) {
+      const touched: string[] = [];
+      const touch = (name: string) => () => {
+        touched.push(name);
+        return Promise.resolve();
+      };
+      const deps: OrchestrationDeps = {
+        getOrderByOrderRefHex: () => Promise.resolve(quoteOrder({ status: "funded", onchainTxHash })),
+        markOrderFunded: touch("funded"),
+        markOrderPaying: touch("paying"),
+        payViaVtpass: () => {
+          touched.push("biller");
+          return Promise.resolve({ error: "x" });
+        },
+        markOrderPaid: touch("paid"),
+        markOrderFailed: touch("failed"),
+      };
+      await assertRejects(
+        () => handleConfirmedOnchainPayment(makeEvent(new Uint8Array(32)), "tx-b", deps, { refundReason }),
+        OrderRaceError,
+      );
+      assertEquals(touched, []);
+    }
+  }
 });

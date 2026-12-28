@@ -195,6 +195,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         amountKobo: Number(row.amount_kobo),
         assetCode: row.asset_code,
         assetAmountStroops: BigInt(row.asset_amount_stroops_text),
+        onchainTxHash: row.onchain_tx_hash,
       };
     },
 
