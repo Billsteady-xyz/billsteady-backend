@@ -21,7 +21,7 @@
 // Nothing here decides whether a payment covers an order; that comparison
 // stays in api-handler.ts, next to the other order checks.
 import { scValToNative, xdr } from "npm:@stellar/stellar-sdk@13";
-import { type BillPaidEvent, orderRefToHex, parseBillPaidEvent } from "./payment-event-indexer.ts";
+import { type OnchainPayment, orderRefToHex, parseBillPaidEvent } from "./payment-event-indexer.ts";
 
 export type OnchainVerificationCode =
   | "rpc_error"
@@ -50,6 +50,7 @@ export interface OnchainVerifierConfig {
 interface RpcEvent {
   type?: string;
   ledger?: number;
+  ledgerClosedAt?: string;
   contractId?: string;
   txHash?: string;
   topic?: unknown[];
@@ -59,6 +60,8 @@ interface RpcEvent {
 interface GetTransactionResult {
   status?: string;
   ledger?: number;
+  /** Ledger close time, unix seconds (a string on current RPC versions). */
+  createdAt?: string | number;
 }
 
 interface GetEventsResult {
@@ -75,10 +78,18 @@ function decodeScVal(encoded: unknown): unknown {
   }
 }
 
+/** The event's own close time, else the transaction's (same ledger). */
+function closeTime(event: RpcEvent, tx?: GetTransactionResult): Date | null {
+  const fromEvent = Date.parse(event.ledgerClosedAt ?? "");
+  if (Number.isFinite(fromEvent)) return new Date(fromEvent);
+  const seconds = Number(tx?.createdAt);
+  return Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000) : null;
+}
+
 export function createOnchainVerifier(config: OnchainVerifierConfig): (
   txHash: string,
   expectedOrderRefHex?: string,
-) => Promise<BillPaidEvent> {
+) => Promise<OnchainPayment> {
   const doFetch = config.fetchImpl ?? fetch;
   let nextId = 1;
 
@@ -117,7 +128,7 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
   return async function verifyOnchainPayment(
     txHash: string,
     expectedOrderRefHex?: string,
-  ): Promise<BillPaidEvent> {
+  ): Promise<OnchainPayment> {
     const normalized = txHash.toLowerCase();
 
     const tx = await rpc<GetTransactionResult>("getTransaction", { hash: normalized });
@@ -140,7 +151,8 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
     // evidence for this order; the other events in the same tx are skipped.
     // Two events with the SAME order ref remain ambiguous - that is one
     // payment claimed twice - and is rejected rather than settled.
-    let match: BillPaidEvent | null = null;
+    let match: OnchainPayment | null = null;
+    let pastLedger = false;
     let cursor: string | undefined;
     for (let page = 0; page < 10; page++) {
       const params: Record<string, unknown> = cursor
@@ -157,6 +169,11 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
       const events = result.events ?? [];
 
       for (const event of events) {
+        if (typeof event.ledger === "number" && event.ledger > tx.ledger) {
+          // Events are in ledger order, so this tx has nothing further on.
+          pastLedger = true;
+          break;
+        }
         if (event.type !== "contract") continue;
         if (event.contractId !== config.routerContractId) continue;
         if (event.txHash?.toLowerCase() !== normalized) continue;
@@ -174,11 +191,15 @@ export function createOnchainVerifier(config: OnchainVerifierConfig): (
             "ambiguous_event",
           );
         }
-        match = parsed;
+        const ledgerClosedAt = closeTime(event, tx);
+        if (!ledgerClosedAt) {
+          throw new OnchainVerificationError("Stellar RPC did not report when the payment's ledger closed", "rpc_error");
+        }
+        match = { ...parsed, txHash: normalized, ledgerClosedAt };
       }
 
       // A short page means there is nothing after it.
-      if (!result.cursor || events.length === 0) break;
+      if (pastLedger || !result.cursor || events.length === 0) break;
       cursor = result.cursor;
     }
 

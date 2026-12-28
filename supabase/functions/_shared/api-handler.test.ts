@@ -10,7 +10,7 @@ import {
   handleApiRequest,
   routePath,
 } from "./api-handler.ts";
-import type { BillPaidEvent } from "./payment-event-indexer.ts";
+import type { OnchainPayment } from "./payment-event-indexer.ts";
 import type { VtpassPayResult } from "./payment-orchestration.ts";
 import { issueSessionJwt } from "./supabase-jwt.ts";
 import { OrderRaceError } from "./errors.ts";
@@ -53,13 +53,15 @@ function hexToBytes(hex: string): Uint8Array {
   return bytes;
 }
 
-function eventFor(refHex = "11".repeat(32), overrides: Partial<BillPaidEvent> = {}): BillPaidEvent {
+function eventFor(refHex = "11".repeat(32), overrides: Partial<OnchainPayment> = {}): OnchainPayment {
   return {
     payer: USER_A.address,
     billerId: "ikeja_electric",
     orderRef: hexToBytes(refHex),
     amountStroops: 123_333_334n,
     token: USDC_TOKEN,
+    txHash: "00".repeat(32),
+    ledgerClosedAt: new Date("2026-11-11T10:05:00.000Z"),
     ...overrides,
   };
 }
@@ -68,7 +70,7 @@ interface FakeState {
   orders: PaymentOrder[];
   owners: Map<string, string>;
   idempotency: Map<string, { order: PaymentOrder; input: CreateOrderInput }>;
-  events: Map<string, BillPaidEvent>;
+  events: Map<string, OnchainPayment>;
   calls: string[];
 }
 
@@ -78,7 +80,7 @@ interface FakeOptions {
   now?: Date;
   quoteTtlSeconds?: number;
   verify?: (biller: Biller, customerRef: string) => Promise<BillVerification>;
-  events?: Map<string, BillPaidEvent>;
+  events?: Map<string, OnchainPayment>;
   payResult?: VtpassPayResult | { error: string };
 }
 
@@ -114,7 +116,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     verifyOnchainPayment: async (txHash) => {
       const event = state.events.get(txHash);
       if (!event) throw new ApiError(400, "transaction not found on-chain", "onchain_verification_failed");
-      return event;
+      return { ...event, txHash };
     },
 
     async createOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
@@ -525,7 +527,7 @@ Deno.test("POST /:id/onchain-confirmed: rejects a mismatched order_ref and never
 });
 
 Deno.test("POST /:id/onchain-confirmed: rejects underpayment, a different payer, biller and asset", async () => {
-  const cases: Array<{ patch: Partial<BillPaidEvent>; code: string }> = [
+  const cases: Array<{ patch: Partial<OnchainPayment>; code: string }> = [
     { patch: { amountStroops: 123_333_333n }, code: "underpaid" },
     { patch: { payer: USER_B.address }, code: "payer_mismatch" },
     { patch: { billerId: "mtn" }, code: "biller_mismatch" },
@@ -692,4 +694,63 @@ Deno.test("ApiError is a real Error subclass (so `instanceof` survives bundling)
   assert(err instanceof Error);
   assertEquals(err.status, 409);
   assertEquals(err.code, "y");
+});
+
+Deno.test("POST /:id/onchain-confirmed: a payment made after expiry + grace is recorded, never settled, refund owed", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token); // expires 10:10, grace to 10:15
+  const txHash = "b1".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex, { ledgerClosedAt: new Date("2026-11-11T10:15:01.000Z") }));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  const updated = await res.json();
+  assertEquals(updated.status, "failed");
+  assertEquals(updated.onchainTxHash, txHash);
+  assert(updated.failureReason.includes("owed a full refund"));
+  assertEquals(state.calls, [
+    `markOrderFunded(${order.id})`,
+    `markOrderPaying(${order.id})`,
+    `markOrderFailed(${order.id})`,
+  ]);
+});
+
+Deno.test("POST /:id/onchain-confirmed: a timely payment confirmed days late still settles", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  deps.now = () => new Date("2026-11-14T10:00:00.000Z");
+  const txHash = "b2".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals((await res.json()).status, "paid");
+});
+
+Deno.test("POST /:id/onchain-confirmed: a funded order resumes from its recorded payment, not a newly named one", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const { id, orderRefHex } = await createOrderFor(deps, token);
+  const recorded = "b3".repeat(32);
+  const second = "b4".repeat(32);
+  const row = state.orders.find((o) => o.id === id)!;
+  row.status = "funded";
+  row.onchainTxHash = recorded;
+  state.events.set(recorded, eventFor(orderRefHex));
+  state.events.set(second, eventFor(orderRefHex, { ledgerClosedAt: new Date("2026-12-01T00:00:00.000Z") }));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${id}/onchain-confirmed`, { token, body: { txHash: second } }),
+    deps,
+  );
+  const updated = await res.json();
+  assertEquals(updated.status, "paid");
+  assertEquals(updated.onchainTxHash, recorded);
 });

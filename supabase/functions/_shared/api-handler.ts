@@ -19,15 +19,12 @@
 // access goes through `ApiDeps`, so the whole thing is testable with
 // in-memory fakes (see api-handler.test.ts). The real wiring lives in
 // supabase/functions/api/index.ts.
-import { type BillPaidEvent, orderRefToHex } from "./payment-event-indexer.ts";
-import {
-  type OrchestrationDeps,
-  handleConfirmedOnchainPayment,
-} from "./payment-orchestration.ts";
+import type { OnchainPayment } from "./payment-event-indexer.ts";
+import type { OrchestrationDeps } from "./payment-orchestration.ts";
+import { confirmPayment } from "./payment-check.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
 import { verifySessionJwt } from "./supabase-jwt.ts";
 import { koboToAssetStroops, type NgnRates } from "./rates.ts";
-import { OrderRaceError } from "./errors.ts";
 
 export type AssetCode = "XLM" | "USDC";
 
@@ -108,7 +105,7 @@ export interface ApiDeps extends ApiStore {
   generateOrderRef: () => Uint8Array;
   verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification>;
   getRates(): Promise<NgnRates>;
-  verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<BillPaidEvent>;
+  verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<OnchainPayment>;
   /** The SAC address (C...) `pay()` must use for a given asset. The handler
    * checks the on-chain event's token against this, so an amount in the
    * wrong asset (a worthless self-minted token, or XLM when USDC was
@@ -359,53 +356,22 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       // tx hash: a single transaction can carry several pay() ops (a batched
       // payment funding multiple orders), so the verifier is asked for the
       // event whose order_ref matches this order exactly.
-      const event = await deps.verifyOnchainPayment(txHash, order.orderRefHex);
+      //
+      // A resumed `funded` order is judged by the payment already on record,
+      // not by whichever hash this request names: a second payment must not
+      // change the outcome of the first.
+      const payment = await deps.verifyOnchainPayment(
+        order.status === "funded" && order.onchainTxHash ? order.onchainTxHash : txHash,
+        order.orderRefHex,
+      );
 
-      // The order_ref is the unguessable 32-byte link between this row and
-      // the on-chain call. Everything else below narrows the event to this
-      // exact payer/biller/asset; the amount check allows overpayment
-      // (rounding or a generous payer) but never underpayment.
-      if (orderRefToHex(event.orderRef) !== order.orderRefHex) {
-        throw new ApiError(400, "the on-chain payment does not match this order reference", "order_ref_mismatch");
-      }
-      if (event.billerId !== order.onchainBillerId) {
-        throw new ApiError(400, "the on-chain payment is for a different biller", "biller_mismatch");
-      }
-      if (event.payer !== order.stellarAddress) {
-        throw new ApiError(400, "the on-chain payment came from a different wallet", "payer_mismatch");
-      }
-      // The critical asset check: the amount alone is meaningless if it
-      // moved in the wrong token. Without this, a payer could settle an
-      // order with a worthless self-minted token and have a real bill paid
-      // on the merchant-of-record's money.
-      if (event.token !== deps.expectedTokenAddress(order.assetCode)) {
-        throw new ApiError(
-          400,
-          `the on-chain payment used the wrong asset: the order expects ${order.assetCode}`,
-          "asset_mismatch",
-        );
-      }
-      if (event.amountStroops < order.assetAmountStroops) {
-        throw new ApiError(
-          400,
-          `underpaid: the quote requires ${order.assetAmountStroops} stroops, the payment was ${event.amountStroops}`,
-          "underpaid",
-        );
-      }
-
-      // Reuses the tested orchestrator, which marks the order funded before
-      // it ever calls the settler (see payment-orchestration.ts). A failure
-      // here still returns the order: the on-chain payment is real, so the
-      // client must see `failed`/`refunded`, not a generic HTTP error.
-      try {
-        await handleConfirmedOnchainPayment(event, txHash, deps.orchestration);
-      } catch (err) {
-        // Two confirmations of the same payment raced; the loser's
-        // conditional UPDATE matched no row. Returning the winner's current
-        // order is correct - and the loser must not call VTpass again,
-        // which is why this is handled here rather than retried.
-        if (!(err instanceof OrderRaceError)) throw err;
-      }
+      // Every check, the expiry rule, and the funded-before-settled ordering
+      // live in payment-check.ts, shared with the reconcile job. A
+      // settlement failure still returns the order: the on-chain payment is
+      // real, so the client must see `failed`, not a generic HTTP error. A
+      // lost race returns the winner's current order.
+      const result = await confirmPayment(order, payment, deps);
+      if (result.outcome === "rejected") throw new ApiError(400, result.message, result.code);
 
       const updated = await deps.getOrderForUser(orderId, user.userId);
       if (!updated) throw new ApiError(500, "order disappeared after confirmation", "internal");

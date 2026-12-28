@@ -49,6 +49,12 @@ export async function handleConfirmedOnchainPayment(
   event: BillPaidEvent,
   onchainTxHash: string,
   deps: OrchestrationDeps,
+  opts: {
+    /** Set when the payment is real but must not be settled (it arrived
+     * after the quote expired). The order still walks funded -> paying ->
+     * failed so the money is on record, but the biller is never called. */
+    refundReason?: string;
+  } = {},
 ): Promise<OrchestrationResult> {
   const orderRefHex = orderRefToHex(event.orderRef);
   const order = await deps.getOrderByOrderRefHex(orderRefHex);
@@ -92,6 +98,11 @@ export async function handleConfirmedOnchainPayment(
   // concurrent worker already resumed this order, this throws
   // OrderRaceError and the loser must not call VTpass again.
   await deps.markOrderPaying(order.id);
+
+  if (opts.refundReason !== undefined) {
+    await deps.markOrderFailed(order.id, opts.refundReason);
+    return { ok: false, reason: opts.refundReason, orderId: order.id };
+  }
 
   let result: VtpassPayResult | { error: string };
   try {

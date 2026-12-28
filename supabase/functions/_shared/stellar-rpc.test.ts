@@ -34,6 +34,8 @@ function billPaidEvent(opts: {
   billerId?: string;
   amount?: bigint;
   orderRef?: Uint8Array;
+  ledger?: number;
+  ledgerClosedAt?: string;
 } = {}): Record<string, unknown> {
   const data = xdr.ScVal.scvMap([
     new xdr.ScMapEntry({
@@ -52,7 +54,8 @@ function billPaidEvent(opts: {
 
   return {
     type: "contract",
-    ledger: 5676906,
+    ledger: opts.ledger ?? 5676906,
+    ledgerClosedAt: "ledgerClosedAt" in opts ? opts.ledgerClosedAt : "2026-11-11T10:05:00Z",
     contractId: opts.contractId ?? ROUTER,
     txHash: opts.txHash ?? TX_HASH,
     topic: [
@@ -144,7 +147,7 @@ Deno.test("verifies a real soroban-encoded BillPaid event for the given tx", asy
 
 Deno.test("normalizes an uppercase tx hash", async () => {
   const { verify, calls } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({ events: [billPaidEvent()] }),
   });
   await verify(TX_HASH.toUpperCase());
@@ -160,7 +163,7 @@ Deno.test("selects the BillPaid event matching the supplied order ref in a multi
   const refA = new Uint8Array(32).fill(0x01);
   const refB = new Uint8Array(32).fill(0x02);
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({
       events: [
         billPaidEvent({ orderRef: refA, amount: 100n }),
@@ -178,7 +181,7 @@ Deno.test("a tx that paid a different order ref is rejected for this order", asy
   const refA = new Uint8Array(32).fill(0x01);
   const refB = new Uint8Array(32).fill(0x02);
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({ events: [billPaidEvent({ orderRef: refA })] }),
   });
 
@@ -189,7 +192,7 @@ Deno.test("a tx that paid a different order ref is rejected for this order", asy
 Deno.test("two payments for the same order ref in one tx are rejected as ambiguous", async () => {
   const refA = new Uint8Array(32).fill(0x01);
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({ events: [billPaidEvent({ orderRef: refA }), billPaidEvent({ orderRef: refA })] }),
   });
 
@@ -215,7 +218,7 @@ Deno.test("a failed transaction is rejected as tx_failed (it cannot have paid a 
 
 Deno.test("events from another transaction are ignored", async () => {
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({
       events: [billPaidEvent({ txHash: "cd".repeat(32) })],
     }),
@@ -226,7 +229,7 @@ Deno.test("events from another transaction are ignored", async () => {
 
 Deno.test("events from another contract are ignored", async () => {
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({
       events: [billPaidEvent({ contractId: "COTHER0000000000000000000000000000000000000000000000000" })],
     }),
@@ -246,7 +249,7 @@ Deno.test("a non-BillPaid event from the same tx is not mistaken for a payment",
   };
 
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({ events: [transfer] }),
   });
   const err = await assertRejects(() => verify(TX_HASH), OnchainVerificationError);
@@ -273,7 +276,7 @@ Deno.test("an HTTP failure is surfaced as rpc_error", async () => {
 
 Deno.test("an undecodable topic or value is ignored rather than throwing", async () => {
   const { verify } = verifierWith({
-    getTransaction: () => ({ status: "SUCCESS", ledger: 1 }),
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
     getEvents: () => ({
       events: [{
         type: "contract",
@@ -288,4 +291,41 @@ Deno.test("an undecodable topic or value is ignored rather than throwing", async
   const err = await assertRejects(() => verify(TX_HASH), OnchainVerificationError);
   assertEquals((err as OnchainVerificationError).code, "event_not_found");
   assert(err instanceof OnchainVerificationError);
+});
+
+Deno.test("reports the ledger close time, falling back to the transaction's own", async () => {
+  const fromEvent = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906, createdAt: "1" }),
+    getEvents: () => ({ events: [billPaidEvent()] }),
+  });
+  assertEquals((await fromEvent.verify(TX_HASH)).ledgerClosedAt.toISOString(), "2026-11-11T10:05:00.000Z");
+
+  const fromTx = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906, createdAt: "1798440531" }),
+    getEvents: () => ({ events: [billPaidEvent({ ledgerClosedAt: undefined })] }),
+  });
+  const payment = await fromTx.verify(TX_HASH);
+  assertEquals(payment.ledgerClosedAt.getTime(), 1798440531000);
+  assertEquals(payment.txHash, TX_HASH);
+});
+
+Deno.test("no close time anywhere is an rpc_error: expiry must never be guessed", async () => {
+  const { verify } = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
+    getEvents: () => ({ events: [billPaidEvent({ ledgerClosedAt: undefined })] }),
+  });
+  const err = await assertRejects(() => verify(TX_HASH), OnchainVerificationError);
+  assertEquals((err as OnchainVerificationError).code, "rpc_error");
+});
+
+Deno.test("stops paging once events are past the transaction's ledger", async () => {
+  const { verify, calls } = verifierWith({
+    getTransaction: () => ({ status: "SUCCESS", ledger: 5676906 }),
+    getEvents: () => ({
+      events: [billPaidEvent(), billPaidEvent({ txHash: "cd".repeat(32), ledger: 5676907 })],
+      cursor: "more",
+    }),
+  });
+  await verify(TX_HASH);
+  assertEquals(calls.filter((c) => c.method === "getEvents").length, 1);
 });
