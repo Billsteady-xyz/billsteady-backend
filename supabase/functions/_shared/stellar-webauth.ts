@@ -44,7 +44,13 @@ export function buildChallenge(opts: {
 }
 
 export type VerifyChallengeResult =
-  | { ok: true; clientAccountId: string }
+  | {
+    ok: true;
+    clientAccountId: string;
+    /** Hex hash of the challenge body. The same however many signatures the
+     * envelope carries, so it identifies the challenge for single use. */
+    challengeHash: string;
+  }
   | { ok: false; reason: string };
 
 export function verifyChallenge(opts: {
@@ -59,7 +65,7 @@ export function verifyChallenge(opts: {
     // timebounds, first-operation shape, home-domain match) and tells us
     // who the client claims to be - but per its own docs, it does NOT
     // verify the client's signature. That's the separate call below.
-    const { clientAccountID } = WebAuth.readChallengeTx(
+    const { tx, clientAccountID } = WebAuth.readChallengeTx(
       opts.signedChallengeXdr,
       opts.serverAccountId,
       opts.networkPassphrase,
@@ -79,7 +85,7 @@ export function verifyChallenge(opts: {
       opts.webAuthDomain,
     );
 
-    return { ok: true, clientAccountId: clientAccountID };
+    return { ok: true, clientAccountId: clientAccountID, challengeHash: tx.hash().toString("hex") };
   } catch (err) {
     return { ok: false, reason: err instanceof Error ? err.message : String(err) };
   }

@@ -2,9 +2,9 @@
 // verifies a signed challenge and issues a BillSteady session JWT. This is
 // the primary login path (see supabase-jwt.ts's header comment for why a
 // self-issued JWT instead of a GoTrue session).
-import { Keypair } from "npm:@stellar/stellar-sdk@13";
+import { Keypair, StrKey } from "npm:@stellar/stellar-sdk@13";
 import { positiveIntEnv, requireEnv } from "../_shared/env.ts";
-import { CORS_HEADERS, json, tooManyRequests } from "../_shared/http.ts";
+import { CORS_HEADERS, json, readBoundedText, tooManyRequests } from "../_shared/http.ts";
 import { clientIp, createRateLimiter, type RateLimiter } from "../_shared/rate-limit.ts";
 import { buildChallenge, verifyChallenge } from "../_shared/stellar-webauth.ts";
 import { issueSessionJwt } from "../_shared/supabase-jwt.ts";
@@ -20,6 +20,8 @@ export interface Deps {
   jwtIssuer: string;
   jwtTtlSeconds: number;
   rateLimit: RateLimiter;
+  /** Records a verified challenge as spent. false if it already was. */
+  consumeChallenge: (challengeHash: string) => Promise<boolean>;
   /** Looks up (or creates, on first login) the public.users row for this
    * stellar address, returning its id - the value issueSessionJwt puts in
    * the token's `sub` claim. */
@@ -31,8 +33,24 @@ export interface Deps {
  * behind one shared address, and they must not lock each other out. */
 const SIGN_IN_LIMIT = 120;
 const SIGN_IN_WINDOW_SECONDS = 60;
+/** A signed challenge is about 1-2 KB of base64. */
+const MAX_BODY_BYTES = 16_384;
 
 export async function handleRequest(req: Request, deps: Deps): Promise<Response> {
+  try {
+    return await route(req, deps);
+  } catch (err) {
+    // Without this the runtime answers with a bare 500 and no CORS headers,
+    // which the browser reports as an unexplained network failure.
+    console.error("sep10-auth: unhandled error", err instanceof Error ? err.message : err);
+    return json(
+      { error: "Something went wrong on our side. Please try signing in again.", code: "internal" },
+      500,
+    );
+  }
+}
+
+async function route(req: Request, deps: Deps): Promise<Response> {
   // A cross-origin POST with Content-Type: application/json is preflighted.
   // Without this branch the browser sees a 405 with no allow headers and
   // silently blocks sign-in entirely, even though the wallet connect
@@ -49,6 +67,9 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
   if (req.method === "GET") {
     const account = url.searchParams.get("account");
     if (!account) return json({ error: "missing required query param: account" }, 400);
+    if (!StrKey.isValidEd25519PublicKey(account)) {
+      return json({ error: "That is not a valid Stellar account address.", code: "invalid_request" }, 400);
+    }
 
     const challenge = buildChallenge({
       serverSecret: deps.serverSecret,
@@ -62,8 +83,10 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
 
   if (req.method === "POST") {
     let body: unknown;
+    const text = await readBoundedText(req, MAX_BODY_BYTES);
+    if (text === null) return json({ error: "That request is too large.", code: "body_too_large" }, 413);
     try {
-      body = await req.json();
+      body = JSON.parse(text);
     } catch {
       return json({ error: "invalid JSON body" }, 400);
     }
@@ -81,9 +104,23 @@ export async function handleRequest(req: Request, deps: Deps): Promise<Response>
       webAuthDomain: deps.webAuthDomain,
     });
 
-    if (!result.ok) return json({ error: `challenge verification failed: ${result.reason}` }, 401);
+    if (!result.ok) {
+      console.warn(`sep10-auth: challenge rejected: ${result.reason}`);
+      return json(
+        { error: "We could not verify your wallet's signature. Please sign in again.", code: "challenge_invalid" },
+        401,
+      );
+    }
 
     const user = await deps.findOrCreateUserByStellarAddress(result.clientAccountId);
+    // Spent last, once nothing else can fail but signing the token, so a
+    // database hiccup above does not cost the user another wallet prompt.
+    if (!(await deps.consumeChallenge(result.challengeHash))) {
+      return json(
+        { error: "This sign-in request was already used. Please sign in again.", code: "challenge_used" },
+        401,
+      );
+    }
     const token = await issueSessionJwt({
       userId: user.id,
       stellarAddress: result.clientAccountId,
@@ -118,6 +155,8 @@ if (import.meta.main) {
     jwtIssuer: Deno.env.get("SESSION_JWT_ISSUER") ?? "billsteady",
     jwtTtlSeconds: positiveIntEnv("SESSION_JWT_TTL_SECONDS", 3600),
     rateLimit: createRateLimiter(client),
+    // Only a literal true counts: anything unexpected refuses the sign-in.
+    consumeChallenge: async (hash) => (await client.rpc<unknown>("consume_sep10_challenge", { p_hash: hash })) === true,
     findOrCreateUserByStellarAddress: (address) => users.findOrCreateUserByStellarAddress(address),
   };
 
