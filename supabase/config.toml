@@ -437,3 +437,7 @@ verify_jwt = false
 # itself (and refuses to run without). It is not a Supabase JWT.
 [functions.reconcile]
 verify_jwt = false
+
+# Public research survey: no sign-in.
+[functions.survey]
+verify_jwt = false
