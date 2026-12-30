@@ -1,5 +1,10 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
-import { handleConfirmedOnchainPayment, type OrchestrationDeps, type PaymentOrderRow } from "./payment-orchestration.ts";
+import {
+  handleConfirmedOnchainPayment,
+  type OrchestrationDeps,
+  type PaymentOrderRow,
+  resolvePayingOrder,
+} from "./payment-orchestration.ts";
 import { OrderRaceError } from "./errors.ts";
 import type { BillPaidEvent } from "./payment-event-indexer.ts";
 
@@ -25,6 +30,9 @@ function quoteOrder(overrides: Partial<PaymentOrderRow> = {}): PaymentOrderRow {
     assetCode: "USDC",
     assetAmountStroops: 12_333_334n,
     onchainTxHash: null,
+    payerPhone: "2348031234567",
+    meterType: "prepaid",
+    providerRequestId: null,
     ...overrides,
   };
 }
@@ -35,6 +43,7 @@ Deno.test("handleConfirmedOnchainPayment: marks funded BEFORE calling VTpass, in
   const callLog: string[] = [];
 
   const deps: OrchestrationDeps = {
+    querySettlement: () => Promise.reject(new Error("must not be called")),
     getOrderByOrderRefHex: async () => order,
     markOrderFunded: async (id, tx) => {
       callLog.push(`markOrderFunded(${id}, ${tx})`);
@@ -72,6 +81,7 @@ Deno.test("handleConfirmedOnchainPayment: marks funded BEFORE calling VTpass, in
 Deno.test("handleConfirmedOnchainPayment: no matching order means VTpass is never called", async () => {
   let vtpassCalled = false;
   const deps: OrchestrationDeps = {
+    querySettlement: () => Promise.reject(new Error("must not be called")),
     getOrderByOrderRefHex: async () => null,
     markOrderFunded: async () => {},
     markOrderPaying: async () => {},
@@ -97,6 +107,7 @@ Deno.test("handleConfirmedOnchainPayment: an already-funded order resumes settle
   const callLog: string[] = [];
 
   const deps: OrchestrationDeps = {
+    querySettlement: () => Promise.reject(new Error("must not be called")),
     getOrderByOrderRefHex: async () => order,
     markOrderFunded: async () => {
       markFundedCalled = true;
@@ -125,6 +136,7 @@ Deno.test("handleConfirmedOnchainPayment: an order past funded never calls VTpas
   const order = quoteOrder({ status: "paid" });
   let vtpassCalled = false;
   const deps: OrchestrationDeps = {
+    querySettlement: () => Promise.reject(new Error("must not be called")),
     getOrderByOrderRefHex: async () => order,
     markOrderFunded: async () => {},
     markOrderPaying: async () => {},
@@ -141,36 +153,92 @@ Deno.test("handleConfirmedOnchainPayment: an order past funded never calls VTpas
   assertEquals(vtpassCalled, false, "a settled order must never be settled twice");
 });
 
-Deno.test("handleConfirmedOnchainPayment: a thrown VTpass error marks the order failed, not stuck in paying", async () => {
-  const order = quoteOrder();
-  let failedReason = "";
-  const deps: OrchestrationDeps = {
-    getOrderByOrderRefHex: async () => order,
-    markOrderFunded: async () => {
-      order.status = "funded";
-    },
-    markOrderPaying: async () => {
-      order.status = "paying";
-    },
-    payViaVtpass: async () => {
-      throw new Error("network timeout");
-    },
-    markOrderPaid: async () => {
-      throw new Error("must not be called");
-    },
-    markOrderFailed: async (_id, reason) => {
-      failedReason = reason;
-    },
+/** An in-memory order whose transitions behave like the real store's. */
+function tracked(order: PaymentOrderRow, overrides: Partial<OrchestrationDeps> = {}) {
+  const log: string[] = [];
+  const move = (from: string, to: PaymentOrderRow["status"]) => {
+    if (order.status !== from) return Promise.reject(new OrderRaceError(order.id, to));
+    order.status = to;
+    log.push(to);
+    return Promise.resolve();
   };
+  const deps: OrchestrationDeps = {
+    getOrderByOrderRefHex: () => Promise.resolve({ ...order }),
+    markOrderFunded: () => move("quote", "funded"),
+    markOrderPaying: (_id, requestId) => {
+      order.providerRequestId = requestId;
+      return move("funded", "paying");
+    },
+    payViaVtpass: () => Promise.reject(new Error("must not be called")),
+    querySettlement: () => Promise.reject(new Error("must not be called")),
+    markOrderPaid: () => move("paying", "paid"),
+    markOrderFailed: () => move("paying", "failed"),
+    ...overrides,
+  };
+  return { deps, log, order };
+}
+const anyEvent = () => makeEvent(crypto.getRandomValues(new Uint8Array(32)));
 
-  const result = await handleConfirmedOnchainPayment(makeEvent(crypto.getRandomValues(new Uint8Array(32))), "tx", deps);
-  assertEquals(result.ok, false);
-  assertEquals(failedReason, "network timeout");
+Deno.test("an unclear answer or a crash leaves the order in paying, never failed", async () => {
+  for (
+    const payViaVtpass of [
+      () => Promise.resolve({ pending: "timeout" }),
+      () => Promise.reject(new Error("network timeout")),
+    ]
+  ) {
+    const w = tracked(quoteOrder(), { payViaVtpass });
+    const result = await handleConfirmedOnchainPayment(anyEvent(), "tx", w.deps);
+    assertEquals(w.log, ["funded", "paying"]);
+    assert(!result.ok && result.pending && !result.recordedFailure);
+  }
+});
+
+Deno.test("the purchase id is saved before the biller is called, and is the one it is called with", async () => {
+  let paidWith: string | null = null;
+  const w = tracked(quoteOrder(), {
+    payViaVtpass: (o) => {
+      assertEquals(w.order.status, "paying");
+      assertEquals(o.providerRequestId, w.order.providerRequestId);
+      paidWith = o.providerRequestId;
+      return Promise.resolve({ providerRef: "p", receipt: {} });
+    },
+  });
+  await handleConfirmedOnchainPayment(anyEvent(), "tx", w.deps);
+  assert(paidWith);
+  assertEquals(w.order.status, "paid");
+});
+
+Deno.test("resolvePayingOrder: records a clear answer, keeps waiting on an unclear one, never buys", async () => {
+  const cases = [
+    [{ providerRef: "p", receipt: {} }, "paid"],
+    [{ error: "refused" }, "failed"],
+    [{ pending: "still processing" }, "paying"],
+  ] as const;
+  for (const [answer, status] of cases) {
+    const asked: Array<string | null> = [];
+    const w = tracked(quoteOrder({ status: "paying", providerRequestId: "req-1" }), {
+      querySettlement: (o) => {
+        asked.push(o.providerRequestId);
+        return Promise.resolve(answer);
+      },
+    });
+    await resolvePayingOrder({ ...w.order }, w.deps);
+    assertEquals([w.order.status, asked], [status, ["req-1"]]);
+  }
+});
+
+Deno.test("resolvePayingOrder: does nothing without a purchase id, or once the order has moved on", async () => {
+  for (const o of [quoteOrder({ status: "paying" }), quoteOrder({ status: "paid", providerRequestId: "r" })]) {
+    const w = tracked(o);
+    const result = await resolvePayingOrder({ ...o }, w.deps);
+    assertEquals([result.ok, w.log], [false, []]);
+  }
 });
 
 Deno.test("handleConfirmedOnchainPayment: a VTpass failure marks the order failed, not paid", async () => {
   const order = quoteOrder();
   const deps: OrchestrationDeps = {
+    querySettlement: () => Promise.reject(new Error("must not be called")),
     getOrderByOrderRefHex: async () => order,
     markOrderFunded: async () => {
       order.status = "funded";
@@ -203,6 +271,7 @@ Deno.test("handleConfirmedOnchainPayment: an order funded by one payment is neve
         return Promise.resolve();
       };
       const deps: OrchestrationDeps = {
+        querySettlement: () => Promise.reject(new Error("must not be called")),
         getOrderByOrderRefHex: () => Promise.resolve(quoteOrder({ status: "funded", onchainTxHash })),
         markOrderFunded: touch("funded"),
         markOrderPaying: touch("paying"),

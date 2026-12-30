@@ -1,8 +1,8 @@
 // The `reconcile` Edge Function: called on a schedule (see DEPLOY.md), never
 // by a user. All the logic is in _shared/reconcile.ts; this file is the
 // secret check and the wiring.
-import { envFlag, positiveIntEnv, requireEnv } from "../_shared/env.ts";
-import { createSettler, loadTokenAddresses, onchainConfig } from "../_shared/payment-runtime.ts";
+import { positiveIntEnv, requireEnv } from "../_shared/env.ts";
+import { loadSettlement, loadTokenAddresses, onchainConfig } from "../_shared/payment-runtime.ts";
 import { reconcilePayments, type ReconcileSummary } from "../_shared/reconcile.ts";
 import { createBillPaidScanner, createOnchainVerifier } from "../_shared/stellar-rpc.ts";
 import { createApiStore, createReconcileStore } from "../_shared/supabase-db.ts";
@@ -67,9 +67,7 @@ function buildRun(): () => Promise<ReconcileSummary> {
     url: requireEnv("SUPABASE_URL"),
     serviceRoleKey: requireEnv("SUPABASE_SERVICE_ROLE_KEY"),
   });
-  const { orchestration, hasFinding } = createApiStore(client, {
-    payViaVtpass: createSettler(envFlag("BILLSTEADY_DEMO_MODE")),
-  });
+  const { orchestration, hasFinding } = createApiStore(client, loadSettlement());
   const chain = onchainConfig();
   const expectedTokenAddress = loadTokenAddresses();
   const lookbackLedgers = positiveIntEnv("RECONCILE_LOOKBACK_LEDGERS", DEFAULT_LOOKBACK_LEDGERS);

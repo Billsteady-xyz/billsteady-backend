@@ -104,6 +104,8 @@ export type ConfirmPaymentResult =
    * refunded it. Nothing was changed. */
   | { outcome: "held" }
   | { outcome: "settled" }
+  /** The money is on record, but the biller has not given a clear answer. */
+  | { outcome: "pending" }
   /** Recorded as `failed`: the user is owed a refund. */
   | { outcome: "refund_owed"; reason: string };
 
@@ -125,6 +127,7 @@ export async function confirmPayment(
       refundReason: check.outcome === "refund" ? check.reason : undefined,
     });
     if (result.ok) return { outcome: "settled" };
+    if (result.pending) return { outcome: "pending" };
     return result.recordedFailure ? { outcome: "refund_owed", reason: result.reason } : { outcome: "raced" };
   } catch (err) {
     // The loser of a race matched no row in its conditional UPDATE and must

@@ -2,6 +2,7 @@ import { assert, assertEquals } from "jsr:@std/assert@1";
 import type { PaymentOrder } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
+import type { SettlementResult } from "./payment-orchestration.ts";
 import { LATE_PAYMENT_REASON } from "./payment-check.ts";
 import { type PaymentFinding, reconcilePayments, type ReconcileDeps, type ScanGap } from "./reconcile.ts";
 import { type BillPaidPage, OnchainVerificationError } from "./stellar-rpc.ts";
@@ -28,6 +29,10 @@ function order(n: number, overrides: Partial<PaymentOrder> = {}): PaymentOrder {
     onchainTxHash: null,
     providerRef: null,
     failureReason: null,
+    payerPhone: "2348031234567",
+    meterType: null,
+    token: null,
+    units: null,
     createdAt: "2026-11-11T10:00:00.000Z",
     expiresAt: "2026-11-11T10:10:00.000Z",
     ...overrides,
@@ -53,6 +58,8 @@ interface World {
   payments?: OnchainPayment[];
   pages?: Array<Partial<BillPaidPage> | Error>;
   onRpc?: Map<string, OnchainPayment | Error>;
+  /** What the biller says about a purchase already made. */
+  answers?: Map<string, SettlementResult>;
   stuck?: Array<{ id: string; updatedAt: string; onchainTxHash: string | null }>;
 }
 
@@ -116,6 +123,15 @@ function world(w: World) {
     countOpenIssues: () =>
       Promise.resolve(gaps.length + findings.size + w.orders.filter((o) => o.status === "failed").length + (w.stuck?.length ?? 0)),
     listStuckPaying: () => Promise.resolve(w.stuck ?? []),
+    listPayingOrders: () =>
+      Promise.resolve(
+        w.orders.filter((o) => o.status === "paying").map((o) => ({
+          ...o,
+          userId: "u",
+          billerId: o.billerServiceId,
+          providerRequestId: `req-${o.id}`,
+        })),
+      ),
     verifyOnchainPayment: (hash) => {
       const hit = w.onRpc?.get(hash);
       if (!hit) return Promise.reject(new OnchainVerificationError("transaction not found on-chain", "tx_not_found"));
@@ -124,7 +140,7 @@ function world(w: World) {
     orchestration: {
       getOrderByOrderRefHex: (hex) => {
         const o = w.orders.find((x) => x.orderRefHex === hex);
-        return Promise.resolve(o ? { ...o, userId: "u", billerId: o.billerServiceId } : null);
+        return Promise.resolve(o ? { ...o, userId: "u", billerId: o.billerServiceId, providerRequestId: `req-${o.id}` } : null);
       },
       markOrderFunded: (id, hash) => move(id, "quote", "funded", { onchainTxHash: hash }),
       markOrderPaying: (id) => move(id, "funded", "paying"),
@@ -132,6 +148,7 @@ function world(w: World) {
         billerCalls.push(o.id);
         return Promise.resolve({ providerRef: "p", receipt: {} });
       },
+      querySettlement: (o) => Promise.resolve(w.answers?.get(o.id) ?? { pending: "no answer" }),
       markOrderPaid: (id) => move(id, "paying", "paid"),
       markOrderFailed: (id, reason) => move(id, "paying", "failed", { failureReason: reason }),
     },
@@ -248,6 +265,27 @@ Deno.test("reconcile: a funded order whose transaction left RPC history is repor
   assertEquals(summary.needsOperator.map((i) => i.kind), ["unverifiable_funded"]);
 });
 
+Deno.test("reconcile: orders in paying take the biller's clear answer, and are never bought again", async () => {
+  const w = world({
+    orders: [1, 2, 3].map((n) => order(n, { status: "paying", onchainTxHash: tx(n) })),
+    answers: new Map<string, SettlementResult>([
+      ["order-1", { providerRef: "p", receipt: {} }],
+      ["order-2", { error: "refused" }],
+    ]),
+  });
+  const summary = await reconcilePayments(w.deps);
+  assertEquals([1, 2, 3].map((n) => w.find(`order-${n}`).status), ["paid", "failed", "paying"]);
+  assertEquals([summary.settled, summary.refundOwed, summary.awaitingBiller], [1, 1, 1]);
+  assertEquals(w.billerCalls, []);
+});
+
+Deno.test("reconcile: a purchase with no clear answer counts as recorded, so the scan moves on", async () => {
+  const w = world({ orders: [order(1)], payments: [paid(1)] });
+  w.deps.orchestration.payViaVtpass = () => Promise.resolve({ pending: "timeout" });
+  const summary = await reconcilePayments(w.deps);
+  assertEquals([w.find("order-1").status, summary.awaitingBiller, w.cursor.saved], ["paying", 1, "p1"]);
+});
+
 Deno.test("reconcile: orders stuck in paying are only reported", async () => {
   let cutoff: Date | null = null;
   const w = world({
@@ -317,7 +355,7 @@ Deno.test("reconcile: a late second payment cannot fail an order whose first pay
   });
   const real = w.deps.orchestration.markOrderPaying;
   let crashes = 1;
-  w.deps.orchestration.markOrderPaying = (id) => crashes-- > 0 ? Promise.reject(new Error("db down")) : real(id);
+  w.deps.orchestration.markOrderPaying = (id, r) => crashes-- > 0 ? Promise.reject(new Error("db down")) : real(id, r);
   await reconcilePayments(w.deps);
   assertEquals(w.find("order-1").status, "funded");
   assertEquals(w.find("order-1").onchainTxHash, tx(1));

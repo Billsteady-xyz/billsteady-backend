@@ -28,7 +28,7 @@ import {
   ApiError,
 } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
-import type { OrchestrationDeps, PaymentOrderRow, VtpassPayResult } from "./payment-orchestration.ts";
+import type { OrchestrationDeps, PaymentOrderRow, SettlementResult, VtpassPayResult } from "./payment-orchestration.ts";
 import type { ReconcileDeps } from "./reconcile.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
 import { type PostgrestClient, isUniqueViolation } from "./supabase-rest.ts";
@@ -52,6 +52,11 @@ export interface PaymentOrderDbRow {
   onchain_tx_hash: string | null;
   provider_ref: string | null;
   failure_reason: string | null;
+  payer_phone: string | null;
+  meter_type: PaymentOrder["meterType"];
+  provider_request_id: string | null;
+  receipt_token: string | null;
+  receipt_units: string | null;
   created_at: string;
   expires_at: string;
 }
@@ -85,6 +90,11 @@ const ORDER_COLUMNS = [
   "onchain_tx_hash",
   "provider_ref",
   "failure_reason",
+  "payer_phone",
+  "meter_type",
+  "provider_request_id",
+  "receipt_token:receipt->>token",
+  "receipt_units:receipt->>units",
   "created_at",
   "expires_at",
 ].join(",");
@@ -115,6 +125,10 @@ function toPaymentOrder(row: PaymentOrderDbRow): PaymentOrder {
     onchainTxHash: row.onchain_tx_hash,
     providerRef: row.provider_ref,
     failureReason: row.failure_reason,
+    payerPhone: row.payer_phone,
+    meterType: row.meter_type,
+    token: row.receipt_token,
+    units: row.receipt_units,
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   };
@@ -131,6 +145,24 @@ function toBiller(row: BillerDbRow): Biller {
   };
 }
 
+function toOrderRow(row: PaymentOrderDbRow): PaymentOrderRow {
+  return {
+    id: row.id,
+    status: row.status,
+    userId: row.user_id,
+    billerId: row.biller_service_id,
+    billerName: row.biller_name,
+    customerRef: row.customer_ref,
+    amountKobo: Number(row.amount_kobo),
+    assetCode: row.asset_code,
+    assetAmountStroops: BigInt(row.asset_amount_stroops_text),
+    onchainTxHash: row.onchain_tx_hash,
+    payerPhone: row.payer_phone,
+    meterType: row.meter_type,
+    providerRequestId: row.provider_request_id,
+  };
+}
+
 /** bytea is sent to PostgREST in its hex input format, e.g. "\\x2a2a...". */
 function byteaHex(bytes: Uint8Array): string {
   return `\\x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
@@ -142,7 +174,8 @@ export interface ApiStoreOptions {
    * that the live/stub decision (and the "no sandbox account yet" refusal)
    * lives in the composition root, and so tests never need a network.
    */
-  payViaVtpass: (order: PaymentOrderRow) => Promise<VtpassPayResult | { error: string }>;
+  payViaVtpass: (order: PaymentOrderRow) => Promise<SettlementResult>;
+  querySettlement: (order: PaymentOrderRow) => Promise<SettlementResult>;
 }
 
 export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): ApiStore {
@@ -183,28 +216,15 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         order_ref_hex: `eq.${orderRefHex}`,
         limit: 1,
       });
-      if (rows.length === 0) return null;
-      const row = rows[0];
-      return {
-        id: row.id,
-        status: row.status,
-        userId: row.user_id,
-        billerId: row.biller_service_id,
-        billerName: row.biller_name,
-        customerRef: row.customer_ref,
-        amountKobo: Number(row.amount_kobo),
-        assetCode: row.asset_code,
-        assetAmountStroops: BigInt(row.asset_amount_stroops_text),
-        onchainTxHash: row.onchain_tx_hash,
-      };
+      return rows.length === 0 ? null : toOrderRow(rows[0]);
     },
 
     async markOrderFunded(orderId: string, onchainTxHash: string) {
       await transitionOrder(orderId, "quote", "funded", { onchain_tx_hash: onchainTxHash });
     },
 
-    async markOrderPaying(orderId: string) {
-      await transitionOrder(orderId, "funded", "paying");
+    async markOrderPaying(orderId: string, providerRequestId: string) {
+      await transitionOrder(orderId, "funded", "paying", { provider_request_id: providerRequestId });
     },
 
     async markOrderPaid(orderId: string, result: VtpassPayResult) {
@@ -219,6 +239,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
     },
 
     payViaVtpass: opts.payViaVtpass,
+    querySettlement: opts.querySettlement,
   };
 
   return {
@@ -248,6 +269,8 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         onchain_biller_id: input.biller.onchainBillerId,
         biller_name: input.biller.displayName,
         customer_ref: input.customerRef,
+        payer_phone: input.payerPhone,
+        meter_type: input.meterType,
         amount_kobo: input.amountKobo,
         provider: "vtpass",
         idempotency_key: input.idempotencyKey,
@@ -325,6 +348,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
 /** order_ref filters are 65 characters each and travel in the URL. */
 const REF_BATCH = 50;
 const RECONCILE_LIST_LIMIT = 500;
+const REQUERY_LIST_LIMIT = 50;
 
 export function createReconcileStore(
   client: PostgrestClient,
@@ -336,6 +360,7 @@ export function createReconcileStore(
   | "getOrdersByRefs"
   | "listFundedOrders"
   | "listStuckPaying"
+  | "listPayingOrders"
   | "recordFinding"
   | "recordScanGap"
   | "countOpenIssues"
@@ -379,6 +404,19 @@ export function createReconcileStore(
         limit: RECONCILE_LIST_LIMIT,
       });
       return rows.map(toPaymentOrder);
+    },
+
+    async listPayingOrders(updatedBefore) {
+      const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
+        select: ORDER_COLUMNS,
+        status: "eq.paying",
+        updated_at: `lt.${updatedBefore.toISOString()}`,
+        // Newest first: a few that never get an answer must not use up every
+        // run ahead of the ones that would.
+        order: "updated_at.desc",
+        limit: REQUERY_LIST_LIMIT,
+      });
+      return rows.map(toOrderRow);
     },
 
     async recordFinding(f) {
@@ -431,6 +469,8 @@ function assertSameTerms(existing: PaymentOrder, input: CreateOrderInput): void 
   const same =
     existing.billerServiceId === input.biller.serviceId &&
     existing.customerRef === input.customerRef &&
+    existing.payerPhone === input.payerPhone &&
+    existing.meterType === input.meterType &&
     existing.amountKobo === input.amountKobo &&
     existing.assetCode === input.assetCode &&
     existing.stellarAddress === input.stellarAddress;
