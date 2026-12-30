@@ -67,8 +67,8 @@ VTpass verification only accepts the `000` business code, and the session
 TTL fails fast at boot instead of issuing tokens with a null `exp`.
 
 `reconcile` (scheduled, secret-protected) recovers payments the browser never
-confirmed and resumes `funded` orders; it only reports orders stuck in
-`paying`. Both it and the `api` route go through `_shared/payment-check.ts`,
+confirmed, resumes `funded` orders, and asks VTpass (`/requery`, never `/pay`)
+about orders in `paying`. Both it and the `api` route go through `_shared/payment-check.ts`,
 the one place that decides settle / refund / reject. Quote expiry is judged
 by ledger close time plus a 5 minute grace. Stellar RPC's getEvents returns
 empty pages before the tip: page by cursor, never stop at an empty page.
@@ -79,10 +79,11 @@ never let it pass a payment that is not settled, failed or recorded in
 New tables: revoke `service_role` too, then grant exactly what is used, so
 the SQL tests prove the grants (the test stub grants broad defaults).
 
-Settlement is deliberately incomplete: with `BILLSTEADY_DEMO_MODE=true`,
-verify/pay are stubs; otherwise verification is real but payment settlement
-returns a recorded failure (VTpass `/pay` needs a payer phone this order
-does not carry). See README.md for the endpoint table and exactly what is
+Settlement: with `BILLSTEADY_DEMO_MODE=true`, verify/pay are stubs; otherwise
+both go to VTpass. An unclear answer is `pending` and the order stays in
+`paying`: never turn one into `failed`, or a paid bill gets refunded. Only
+electricity and airtime are offered live. Never run against a VTpass account
+yet. See README.md for the endpoint table and exactly what is
 and isn't proven.
 
 Blocked on external accounts: a Supabase project (so the PostgREST query

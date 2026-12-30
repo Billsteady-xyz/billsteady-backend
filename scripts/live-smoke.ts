@@ -74,10 +74,10 @@ const list0 = await call("GET", "/api/payment-orders", undefined, token);
 check("GET /api/payment-orders with session", list0.status === 200 && Array.isArray(list0.json), `${list0.status} ${list0.text.slice(0, 200)}`);
 
 // 6. verify + quote
-const ver = await call("POST", "/api/bills/verify", { billerId: "ikeja-electric", customerRef: "45012345678" }, token);
+const ver = await call("POST", "/api/bills/verify", { billerId: "ikeja-electric", customerRef: "45012345678", meterType: "prepaid" }, token);
 check("POST /api/bills/verify (demo stub)", ver.status === 200, `${ver.status} ${ver.text.slice(0, 200)}`);
 const idem = crypto.randomUUID();
-const quoteBody = { billerId: "ikeja-electric", customerRef: "45012345678", amountKobo: 100000, assetCode: "XLM", stellarAddress: payer.publicKey(), idempotencyKey: idem };
+const quoteBody = { billerId: "ikeja-electric", customerRef: "45012345678", meterType: "prepaid", phone: "08031234567", amountKobo: 100000, assetCode: "XLM", stellarAddress: payer.publicKey(), idempotencyKey: idem };
 const quote = await call("POST", "/api/payment-orders", quoteBody, token);
 check("POST /api/payment-orders creates a quote", quote.status === 201, `${quote.status} ${quote.text.slice(0, 300)}`);
 const again = await call("POST", "/api/payment-orders", quoteBody, token);

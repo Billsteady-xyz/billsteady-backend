@@ -251,9 +251,28 @@ Connect a testnet Stellar wallet → verify a bill → sign & pay. The payment
 is a real testnet transaction to the router; the backend confirms it
 on-chain and records the order. Settlement is stubbed in demo mode.
 
+## Upgrading to settlement details (migration 0014)
+
+Apply the migration, then deploy the web app, then the functions. The new
+`api` requires a meter type and a phone number for electricity, which the old
+web app does not send; the old `api` ignores them when the new app does.
+
 ## Going to real settlement
 
-Set `BILLSTEADY_DEMO_MODE=false` and provide `VTPASS_BASE_URL`,
-`VTPASS_API_KEY`, `VTPASS_SECRET_KEY`. Note that payment settlement is not
-fully implemented yet (VTpass `/pay` needs a payer phone the current order
-does not carry) — see `README.md` for exactly what is and isn't proven.
+Try VTpass's sandbox first, on testnet: `BILLSTEADY_DEMO_MODE=false`,
+`VTPASS_BASE_URL=https://sandbox.vtpass.com/api`, `VTPASS_API_KEY`,
+`VTPASS_SECRET_KEY`. Their test meters cover success (`1111111111111`),
+pending (`201000000000`), an odd reply (`500000000000`), no reply
+(`400000000000`), a timeout (`300000000000`) and failure (anything else).
+
+`api` and `reconcile` will not start if test coins would meet the live VTpass,
+or real coins the sandbox. The check relies on the passphrase and on the RPC
+address containing "testnet", so never use a testnet RPC under another name.
+
+Live mode offers electricity and airtime only. Data, TV and exams also need a
+plan code that nothing collects yet. The client was written from VTpass's
+public documentation and has never run against a real account: do not use real
+money until every sandbox meter above has been tried.
+
+Keep the VTpass wallet funded. With a low balance every payment fails and
+every payer is owed a refund, which is still sent by hand.
