@@ -1,6 +1,6 @@
 # Deploying the backend
 
-This repo is not deployed anywhere yet. These steps take it from "tests pass
+A testnet demo deployment is live (project `lxozpxviolshuthqnuat`, eu-west-2, deployed 2026-12-09) and passes `scripts/live-smoke.ts` end to end. These steps take it from "tests pass
 locally" to a live, demoable bill-pay flow. There are two stages: a **demo
 deployment** (works end-to-end with a stubbed biller) and a **real
 settlement** (needs a VTpass sandbox account).
@@ -22,10 +22,10 @@ settlement** (needs a VTpass sandbox account).
 ```bash
 supabase login
 supabase link --project-ref <your-project-ref>
-supabase db push
+supabase db push --remote   # CLI v3 targets the local stack without --remote
 ```
 
-This applies the seven migrations (`supabase/migrations/0001..0008`) and
+This applies the eight migrations (`supabase/migrations/0001..0008`) and
 their RLS policies.
 
 ## 2. Deploy the Edge Functions
@@ -35,7 +35,16 @@ supabase functions deploy api
 supabase functions deploy sep10-auth
 ```
 
+`supabase/config.toml` sets `verify_jwt = false` for both functions. Keep
+it: `sep10-auth` must be reachable before sign-in, and `api` verifies
+BillSteady's own session JWT, which the Supabase gateway would reject with
+a 401 before the function ever ran.
+
 ## 3. Set secrets
+
+Put them in a `chmod 600` file outside the repo and run
+`supabase secrets set --env-file <file>`, then delete the file, so no
+secret lands in shell history. The values:
 
 ```bash
 supabase secrets set \
@@ -72,6 +81,9 @@ VITE_STELLAR_NETWORK=testnet
 defaults and only need setting for a non-default deployment.
 
 ## 5. Try it
+
+`scripts/live-smoke.ts` runs the whole flow against the deployment with a
+real testnet pay(); see its header for the env vars.
 
 Connect a testnet Stellar wallet → verify a bill → sign & pay. The payment
 is a real testnet transaction to the router; the backend confirms it
