@@ -131,7 +131,7 @@ This replaced an earlier naira-only bill planner on 2026-11-08 (history up to
 
 ### HTTP surface (the `api` function)
 
-All routes require `Authorization: Bearer <session JWT>` except `OPTIONS`.
+All routes require `Authorization: Bearer <session JWT>` except `OPTIONS` and the two `/requests` routes below.
 Both `api` and `sep10-auth` answer `OPTIONS` with the CORS preflight headers
 a cross-origin browser needs; without that, the signed-challenge POST is
 blocked before it is ever sent.
