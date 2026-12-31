@@ -66,6 +66,11 @@ function orderRow(overrides: Partial<PaymentOrderDbRow> = {}): PaymentOrderDbRow
     onchain_tx_hash: null,
     provider_ref: null,
     failure_reason: null,
+    payer_phone: "2348031234567",
+    meter_type: "prepaid",
+    provider_request_id: null,
+    receipt_token: null,
+    receipt_units: null,
     created_at: "2026-11-11T10:00:00.000Z",
     expires_at: "2026-11-11T10:10:00.000Z",
     ...overrides,
@@ -86,6 +91,8 @@ function createInput(overrides: Partial<CreateOrderInput> = {}): CreateOrderInpu
     userId: USER_ID,
     biller: BILLER,
     customerRef: "04521",
+    payerPhone: "2348031234567",
+    meterType: "prepaid",
     amountKobo: 1850000,
     assetCode: "USDC",
     assetAmountStroops: 123333334n,
@@ -98,7 +105,10 @@ function createInput(overrides: Partial<CreateOrderInput> = {}): CreateOrderInpu
   };
 }
 
-const NO_PAY = () => Promise.resolve({ providerRef: "unused", receipt: null });
+const NO_PAY = {
+  payViaVtpass: () => Promise.resolve({ providerRef: "unused", receipt: null }),
+  querySettlement: () => Promise.resolve({ pending: "unused" }),
+};
 
 Deno.test("listBillers: active only, ordered, and maps snake_case rows", async () => {
   const { client, calls } = fakeClient({
@@ -111,7 +121,7 @@ Deno.test("listBillers: active only, ordered, and maps snake_case rows", async (
       demo_amount_kobo: 500000,
     }],
   });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const billers = await store.listBillers();
   assertEquals(billers, [BILLER]);
@@ -122,7 +132,7 @@ Deno.test("listBillers: active only, ordered, and maps snake_case rows", async (
 
 Deno.test("getBillerByServiceId: returns null for an unknown or inactive biller", async () => {
   const { client } = fakeClient({ select: () => [] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
   assertEquals(await store.getBillerByServiceId("nope"), null);
 });
 
@@ -130,7 +140,7 @@ Deno.test("createOrder: sends bytea hex, stroops as text, and provider=vtpass", 
   const { client, calls } = fakeClient({
     insert: () => [orderRow()],
   });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const result = await store.createOrder(createInput());
   assertEquals(result.created, true);
@@ -152,7 +162,7 @@ Deno.test("createOrder: asks the insert to return the same aliased columns toPay
   // asset_amount_stroops_text, so BigInt(undefined) threw and every new
   // quote 500'd on the live project (the order row was still written).
   const { client, calls } = fakeClient({ insert: () => [orderRow()] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   await store.createOrder(createInput());
 
@@ -170,7 +180,7 @@ Deno.test("createOrder: a unique violation replays the original order when the t
     },
     select: () => [orderRow()],
   });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const result = await store.createOrder(createInput());
   assert(inserted);
@@ -188,7 +198,7 @@ Deno.test("createOrder: reusing an idempotency key with different terms is a 409
     },
     select: () => [orderRow()],
   });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const err = await assertRejects(
     () => store.createOrder(createInput({ amountKobo: 999 })),
@@ -204,13 +214,13 @@ Deno.test("createOrder: a non-unique database error is not swallowed", async () 
       throw new PostgrestError(400, { code: "23503" }, "foreign key violation");
     },
   });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
   await assertRejects(() => store.createOrder(createInput()), PostgrestError);
 });
 
 Deno.test("getOrderForUser: scopes by both id and user_id", async () => {
   const { client, calls } = fakeClient({ select: () => [orderRow()] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const order = await store.getOrderForUser(orderRow().id, USER_ID);
   assertEquals(order?.id, orderRow().id);
@@ -220,7 +230,7 @@ Deno.test("getOrderForUser: scopes by both id and user_id", async () => {
 
 Deno.test("listOrders: only the caller's orders, newest first, capped", async () => {
   const { client, calls } = fakeClient({ select: () => [orderRow()] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const orders = await store.listOrders(USER_ID, 50);
   assertEquals(orders.length, 1);
@@ -232,7 +242,7 @@ Deno.test("listOrders: only the caller's orders, newest first, capped", async ()
 
 Deno.test("orchestration: getOrderByOrderRefHex returns the VTpass service id, not the on-chain id", async () => {
   const { client, calls } = fakeClient({ select: () => [orderRow({ onchain_tx_hash: "ab".repeat(32) })] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   const row = await store.orchestration.getOrderByOrderRefHex("11".repeat(32));
   assertEquals(row?.onchainTxHash, "ab".repeat(32));
@@ -243,13 +253,13 @@ Deno.test("orchestration: getOrderByOrderRefHex returns the VTpass service id, n
 
 Deno.test("orchestration: getOrderByOrderRefHex returns null when nothing matches", async () => {
   const { client } = fakeClient({ select: () => [] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
   assertEquals(await store.orchestration.getOrderByOrderRefHex("ff".repeat(32)), null);
 });
 
 Deno.test("markOrderFunded: conditional on status=quote, and a lost race throws OrderRaceError", async () => {
   const { client, calls } = fakeClient({ update: () => [{ id: orderRow().id }] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   await store.orchestration.markOrderFunded(orderRow().id, "ab".repeat(32));
   assertEquals(calls[0].table, "payment_orders");
@@ -257,7 +267,7 @@ Deno.test("markOrderFunded: conditional on status=quote, and a lost race throws 
   assertEquals((calls[0].body as Record<string, unknown>).status, "funded");
   assertEquals((calls[0].body as Record<string, unknown>).onchain_tx_hash, "ab".repeat(32));
 
-  const losing = createApiStore(fakeClient({ update: () => [] }).client, { payViaVtpass: NO_PAY });
+  const losing = createApiStore(fakeClient({ update: () => [] }).client, NO_PAY);
   await assertRejects(
     () => losing.orchestration.markOrderFunded(orderRow().id, "ab".repeat(32)),
     OrderRaceError,
@@ -266,7 +276,7 @@ Deno.test("markOrderFunded: conditional on status=quote, and a lost race throws 
 
 Deno.test("markOrderPaid: records the provider ref and receipt, conditional on paying", async () => {
   const { client, calls } = fakeClient({ update: () => [{ id: orderRow().id }] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   await store.orchestration.markOrderPaid(orderRow().id, {
     providerRef: "vtpass-123",
@@ -283,7 +293,7 @@ Deno.test("markOrderPaid: records the provider ref and receipt, conditional on p
 
 Deno.test("markOrderFailed: records a reason and never moves to paid", async () => {
   const { client, calls } = fakeClient({ update: () => [{ id: orderRow().id }] });
-  const store = createApiStore(client, { payViaVtpass: NO_PAY });
+  const store = createApiStore(client, NO_PAY);
 
   await store.orchestration.markOrderFailed(orderRow().id, "biller rejected the payment");
   assertEquals(calls[0].params.status, "eq.paying");
@@ -297,6 +307,7 @@ Deno.test("payViaVtpass is the injected implementation, called with the order ro
   });
   let paidOrderId: string | undefined;
   const store = createApiStore(client, {
+    ...NO_PAY,
     payViaVtpass(order) {
       paidOrderId = order.id;
       return Promise.resolve({ providerRef: "x", receipt: null });
@@ -306,6 +317,34 @@ Deno.test("payViaVtpass is the injected implementation, called with the order ro
   const row = await store.orchestration.getOrderByOrderRefHex("11".repeat(32));
   await store.orchestration.payViaVtpass(row!);
   assertEquals(paidOrderId, orderRow().id);
+});
+
+Deno.test("settlement details: written on create, saved with paying, and the token read back", async () => {
+  const { client, calls } = fakeClient({
+    insert: () => [orderRow({ receipt_token: "1234", receipt_units: "79.9 kWh" })],
+    update: () => [{ id: "x" }],
+  });
+  const store = createApiStore(client, NO_PAY);
+  const { order } = await store.createOrder(createInput());
+  await store.orchestration.markOrderPaying("x", "202612300900abc");
+  const inserted = calls[0].body as Record<string, unknown>;
+  assertEquals([inserted.payer_phone, inserted.meter_type], ["2348031234567", "prepaid"]);
+  assertEquals([order.token, order.units], ["1234", "79.9 kWh"]);
+  assertEquals(calls[1].params.status, "eq.funded");
+  assertEquals(calls[1].body, { status: "paying", provider_request_id: "202612300900abc" });
+});
+
+Deno.test("createOrder: the same key with another phone or meter type is a different payment", async () => {
+  for (const change of [{ payerPhone: "2348099999999" }, { meterType: "postpaid" as const }]) {
+    const { client } = fakeClient({
+      insert: () => {
+        throw new PostgrestError(409, { code: "23505" }, "duplicate key");
+      },
+      select: () => [orderRow()],
+    });
+    const err = await assertRejects(() => createApiStore(client, NO_PAY).createOrder(createInput(change)), ApiError);
+    assertEquals(err.code, "idempotency_conflict");
+  }
 });
 
 // --- createReconcileStore ---------------------------------------------------
@@ -385,10 +424,10 @@ Deno.test("reconcile store: the cursor is one row per router", async () => {
 
 Deno.test("store: hasFinding looks at every finding for that payment, resolved or not", async () => {
   const { client, calls } = fakeClient({ select: () => [{ id: 1 }] });
-  assertEquals(await createApiStore(client, { payViaVtpass: NO_PAY }).hasFinding("o", "h"), true);
+  assertEquals(await createApiStore(client, NO_PAY).hasFinding("o", "h"), true);
   assertEquals(calls[0].table, "payment_findings");
   assertEquals(calls[0].params, { select: "id", order_id: "eq.o", tx_hash: "eq.h", limit: 1 });
-  assertEquals(await createApiStore(fakeClient().client, { payViaVtpass: NO_PAY }).hasFinding("o", "h"), false);
+  assertEquals(await createApiStore(fakeClient().client, NO_PAY).hasFinding("o", "h"), false);
 });
 
 Deno.test("reconcile store: a scan gap is inserted once per router and range", async () => {

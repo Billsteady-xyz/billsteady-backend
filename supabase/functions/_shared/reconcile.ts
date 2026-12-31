@@ -8,9 +8,10 @@
 //      record first.
 //   2. Read the router's BillPaid events from where the last run ended, and
 //      confirm any that belong to an order still in `quote`.
-//   3. Report orders stuck in `paying`. Never touch them: the biller may
-//      already have been paid, so both re-paying and auto-failing could lose
-//      real money. A person has to look.
+//   3. Ask the biller about orders left in `paying`, and record a clear
+//      answer. Never pay again and never guess: without a clear answer the
+//      order stays put and is reported, because the biller may already have
+//      been paid.
 //
 // Events are handled a page at a time, and the position is saved after each
 // page. order_refs are free to make up, so anyone can flood the router with
@@ -24,7 +25,9 @@
 // Safe to run at the same time as the API and as itself: it uses the same
 // confirmPayment(), whose conditional UPDATEs let exactly one worker through.
 import type { PaymentOrder } from "./api-handler.ts";
+import { OrderRaceError } from "./errors.ts";
 import { confirmPayment, type ConfirmPaymentDeps } from "./payment-check.ts";
+import { type PaymentOrderRow, resolvePayingOrder } from "./payment-orchestration.ts";
 import { type OnchainPayment, orderRefToHex } from "./payment-event-indexer.ts";
 import { type BillPaidPage, OnchainVerificationError } from "./stellar-rpc.ts";
 
@@ -32,6 +35,8 @@ import { type BillPaidPage, OnchainVerificationError } from "./stellar-rpc.ts";
 const STUCK_PAYING_MS = 10 * 60 * 1000;
 /** Leave a just-funded order to the API request that is working on it. */
 const FUNDED_RESUME_AFTER_MS = 60 * 1000;
+/** Longer than a purchase can take before it gives up. */
+const REQUERY_AFTER_MS = 2 * 60 * 1000;
 
 export interface StuckOrder {
   id: string;
@@ -77,6 +82,7 @@ export interface ReconcileDeps extends ConfirmPaymentDeps {
   getOrdersByRefs(orderRefHexes: string[]): Promise<PaymentOrder[]>;
   listFundedOrders(updatedBefore: Date): Promise<PaymentOrder[]>;
   listStuckPaying(updatedBefore: Date): Promise<StuckOrder[]>;
+  listPayingOrders(updatedBefore: Date): Promise<PaymentOrderRow[]>;
   /** Idempotent, and never touches a finding that already exists. */
   recordFinding(finding: PaymentFinding): Promise<void>;
   /** Idempotent. */
@@ -127,6 +133,8 @@ export interface ReconcileSummary {
   };
   settled: number;
   refundOwed: number;
+  /** The biller has not given a clear answer yet. Asked again next run. */
+  awaitingBiller: number;
   alreadyRecorded: number;
   raced: number;
   /** Events whose order_ref matches no order here. */
@@ -160,6 +168,7 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
     },
     settled: 0,
     refundOwed: 0,
+    awaitingBiller: 0,
     alreadyRecorded: 0,
     raced: 0,
     unknownOrders: 0,
@@ -198,6 +207,9 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
         return true;
       case "refund_owed":
         summary.refundOwed++;
+        return true;
+      case "pending":
+        summary.awaitingBiller++;
         return true;
       case "rejected":
         await find("rejected_payment", order, [payment], result.code);
@@ -283,6 +295,28 @@ export async function reconcilePayments(deps: ReconcileDeps): Promise<ReconcileS
       }
     }
     return complete;
+  }
+
+  // --- 0. waiting for the biller's answer ------------------------------------
+  // First and on a quarter of the budget: someone is waiting for their token.
+  try {
+    for (const order of await deps.listPayingOrders(ago(REQUERY_AFTER_MS))) {
+      if (spent(0.25)) {
+        summary.deferred++;
+        continue;
+      }
+      try {
+        const result = await resolvePayingOrder(order, deps.orchestration);
+        if (result.ok) summary.settled++;
+        else if (result.recordedFailure) summary.refundOwed++;
+        else summary.awaitingBiller++;
+      } catch (err) {
+        if (err instanceof OrderRaceError) summary.raced++;
+        else summary.errors.push(`order ${order.id}: ${message(err)}`);
+      }
+    }
+  } catch (err) {
+    summary.errors.push(`asking about paying orders: ${message(err)}`);
   }
 
   // --- 1. funded, then interrupted -------------------------------------------

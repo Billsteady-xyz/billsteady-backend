@@ -119,10 +119,13 @@ after that pivot; the prior naira-planner version is still in git history
 - **`supabase/functions/api/index.ts` + `sep10-auth/index.ts`** — the live
   composition roots (env → store/RPC/VTpass/rates → handler → `Deno.serve`).
   Settlement mode is explicit: `BILLSTEADY_DEMO_MODE=true` gives stub
-  verify/pay; otherwise VTpass keys are required for verification, and
-  settlement returns a recorded failure because `/pay` needs a payer phone
-  this order does not carry. A real on-chain payment with a failed
-  settlement lands in `failed` (refund owed), never `paid`.
+  verify/pay; otherwise VTpass is used for real.
+- **`supabase/functions/_shared/vtpass.ts`** — buying has three outcomes, not
+  two. Only a documented failure becomes `failed` (refund owed). A timeout, no
+  reply or an unknown code leaves the order in `paying`, and `/requery` settles
+  it later, from `reconcile` or when the user opens History. The purchase id is
+  saved before VTpass is called, and nothing ever buys twice. Written from
+  VTpass's documentation; not yet run against a sandbox account.
 
 ### HTTP surface (the `api` function)
 
@@ -168,14 +171,14 @@ biller is not paid, and `failureReason` tells the user a refund is owed.
 `POST` with `Authorization: Bearer <RECONCILE_SECRET>`, run on a schedule. It
 reads the router's `BillPaid` events from where the last run ended and confirms
 payments the browser never reported, resumes orders left in `funded`, records
-payments that need a refund, and reports (never touches) orders stuck in
-`paying`. The response's `status` is `clean`, `needs_person` or `incomplete`. See [DEPLOY.md](DEPLOY.md) for scheduling and what
+payments that need a refund, and asks VTpass about orders left in `paying`
+(it never buys again; without a clear answer they are only reported). The response's `status` is `clean`, `needs_person` or `incomplete`. See [DEPLOY.md](DEPLOY.md) for scheduling and what
 to do with its report.
 
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All twelve migrations and all eight RLS/schema test files in
+work here. All fourteen migrations and all ten RLS/schema test files in
 `supabase/tests/` were run
 together, in sequence, for real, against a throwaway native PostgreSQL 15
 cluster with a stand-in `auth` schema/roles —

@@ -11,7 +11,7 @@ import {
   routePath,
 } from "./api-handler.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
-import type { VtpassPayResult } from "./payment-orchestration.ts";
+import type { SettlementResult, VtpassPayResult } from "./payment-orchestration.ts";
 import { issueSessionJwt } from "./supabase-jwt.ts";
 import { OrderRaceError } from "./errors.ts";
 
@@ -83,9 +83,12 @@ interface FakeOptions {
   rates?: { xlmToNgn: number; usdcToNgn: number };
   now?: Date;
   quoteTtlSeconds?: number;
-  verify?: (biller: Biller, customerRef: string) => Promise<BillVerification>;
+  verify?: (biller: Biller, customerRef: string, meterType: string | null) => Promise<BillVerification>;
   events?: Map<string, OnchainPayment>;
-  payResult?: VtpassPayResult | { error: string };
+  payResult?: SettlementResult;
+  /** What the biller says when asked about an earlier purchase. */
+  answer?: SettlementResult;
+  canSettle?: (biller: Biller) => boolean;
 }
 
 function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
@@ -122,6 +125,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     },
     hasFinding: () => Promise.resolve(false),
     listBillers: async () => billers,
+    canSettle: opts.canSettle ?? (() => true),
     getBillerByServiceId: async (id) => billers.find((b) => b.serviceId === id) ?? null,
     verifyBillerCustomer: opts.verify ??
       (async (biller, customerRef) => ({
@@ -165,6 +169,10 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
         onchainTxHash: null,
         providerRef: null,
         failureReason: null,
+        payerPhone: input.payerPhone,
+        meterType: input.meterType,
+        token: null,
+        units: null,
         createdAt: now.toISOString(),
         expiresAt: input.expiresAt.toISOString(),
       };
@@ -198,6 +206,9 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
           assetCode: order.assetCode,
           assetAmountStroops: order.assetAmountStroops,
           onchainTxHash: order.onchainTxHash,
+          payerPhone: order.payerPhone,
+          meterType: order.meterType,
+          providerRequestId: "req-1",
         };
       },
       async markOrderFunded(id: string, txHash: string) {
@@ -214,11 +225,16 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
         state.calls.push(`payViaVtpass(${order.id})`);
         return opts.payResult ?? { providerRef: "stub-provider-ref", receipt: { mode: "stub" } };
       },
+      async querySettlement(order) {
+        state.calls.push(`querySettlement(${order.id})`);
+        return opts.answer ?? { pending: "no answer" };
+      },
       async markOrderPaid(id: string, result: VtpassPayResult) {
         state.calls.push(`markOrderPaid(${id})`);
         const order = state.orders.find((o) => o.id === id)!;
         order.status = "paid";
         order.providerRef = result.providerRef;
+        order.token = (result.receipt as { token?: string } | null)?.token ?? null;
       },
       async markOrderFailed(id: string, reason: string) {
         state.calls.push(`markOrderFailed(${id})`);
@@ -268,6 +284,8 @@ async function createOrderFor(
       body: {
         billerId: "ikeja-electric",
         customerRef: "04521",
+        meterType: "prepaid",
+        phone: "0803 123 4567",
         amountKobo: 1850000,
         assetCode: "USDC",
         stellarAddress: USER_A.address,
@@ -331,7 +349,7 @@ Deno.test("POST /bills/verify: verifies a customer reference against the biller"
   const res = await handleApiRequest(
     apiRequest("POST", "/bills/verify", {
       token: await tokenFor(USER_A),
-      body: { billerId: "ikeja-electric", customerRef: "04521" },
+      body: { billerId: "ikeja-electric", customerRef: "04521", meterType: "prepaid" },
     }),
     deps,
   );
@@ -372,6 +390,8 @@ Deno.test("POST /payment-orders: the server owns the quote (rate, stroops, order
       body: {
         billerId: "ikeja-electric",
         customerRef: "04521",
+        meterType: "prepaid",
+        phone: "0803 123 4567",
         amountKobo: 1850000,
         assetCode: "USDC",
         stellarAddress: USER_A.address,
@@ -399,6 +419,8 @@ Deno.test("POST /payment-orders: replaying the same idempotency key returns the 
   const body = {
     billerId: "ikeja-electric",
     customerRef: "04521",
+    meterType: "prepaid",
+    phone: "0803 123 4567",
     amountKobo: 1850000,
     assetCode: "USDC",
     stellarAddress: USER_A.address,
@@ -428,6 +450,8 @@ Deno.test("POST /payment-orders: reusing a key with different terms is a 409", a
       body: {
         billerId: "ikeja-electric",
         customerRef: "04521",
+        meterType: "prepaid",
+        phone: "0803 123 4567",
         amountKobo: 1850001,
         assetCode: "USDC",
         stellarAddress: USER_A.address,
@@ -446,6 +470,8 @@ Deno.test("POST /payment-orders: rejects bad amounts, assets, addresses and miss
   const base = {
     billerId: "ikeja-electric",
     customerRef: "04521",
+    meterType: "prepaid",
+    phone: "0803 123 4567",
     amountKobo: 1850000,
     assetCode: "USDC",
     stellarAddress: USER_A.address,
@@ -793,7 +819,7 @@ Deno.test("rate limit: counted per user and per route group, so confirming is ne
   const a = await tokenFor(USER_A);
   const verify = (token: string) =>
     handleApiRequest(
-      apiRequest("POST", "/bills/verify", { token, body: { billerId: "mtn", customerRef: "0801" } }),
+      apiRequest("POST", "/bills/verify", { token, body: { billerId: "mtn", customerRef: "08031234567" } }),
       deps,
     ).then((r) => r.status);
   assertEquals(await verify(a), 200);
@@ -835,6 +861,8 @@ async function postOrder(deps: ApiDeps, patch: Record<string, unknown>): Promise
       body: {
         billerId: "ikeja-electric",
         customerRef: "04521",
+        meterType: "prepaid",
+        phone: "0803 123 4567",
         amountKobo: 1850000,
         assetCode: "USDC",
         stellarAddress: USER_A.address,
@@ -866,7 +894,7 @@ Deno.test("bounds: customerRef accepts real-world formats and refuses the rest, 
     (await handleApiRequest(
       apiRequest("POST", "/bills/verify", {
         token: await tokenFor(USER_A),
-        body: { billerId: "mtn", customerRef },
+        body: { billerId: "ikeja-electric", customerRef, meterType: "prepaid" },
       }),
       deps,
     )).status;
@@ -962,4 +990,75 @@ Deno.test("POST /:id/onchain-confirmed: a payment under review is a clear 409, n
   assertEquals(body.code, "payment_under_review");
   assert(body.error.includes("do not pay again"));
   assertEquals(state.calls, []);
+});
+
+// --- settlement details -----------------------------------------------------
+
+const errorOf = async (res: Response) => [res.status, (await res.json()).code];
+
+Deno.test("electricity needs a meter type and a Nigerian phone, before any quote exists", async () => {
+  const { deps, state } = fakeDeps();
+  for (
+    const bad of [
+      { meterType: undefined },
+      { meterType: "PREPAID" },
+      { phone: undefined },
+      { phone: "+44 7911 123456" },
+      { phone: "0803 123 456" },
+      { phone: 8031234567 },
+    ]
+  ) {
+    assertEquals(await errorOf(await postOrder(deps, bad)), [400, "invalid_request"], JSON.stringify(bad));
+  }
+  assertEquals(state.orders, []);
+});
+
+Deno.test("the phone is stored in one form, and never sent back", async () => {
+  const { deps, state } = fakeDeps();
+  const res = await postOrder(deps, { phone: "+234 803-123-4567" });
+  assertEquals(res.status, 201);
+  assertEquals(state.orders[0].payerPhone, "2348031234567");
+  assert(!(await res.text()).includes("8031234567"));
+});
+
+Deno.test("airtime goes to a checked phone number, which is also the contact number", async () => {
+  const { deps, state } = fakeDeps();
+  assertEquals((await postOrder(deps, { billerId: "mtn", customerRef: "+234 803 123 4567", phone: undefined })).status, 201);
+  assertEquals([state.orders[0].customerRef, state.orders[0].payerPhone], ["08031234567", "2348031234567"]);
+  assertEquals(await errorOf(await postOrder(deps, { billerId: "mtn", customerRef: "0801" })), [400, "invalid_request"]);
+});
+
+Deno.test("a biller we cannot settle is never listed, checked or quoted", async () => {
+  const { deps, state } = fakeDeps({ canSettle: (b) => b.category !== "airtime" });
+  const token = await tokenFor(USER_A);
+  const list = await (await handleApiRequest(apiRequest("GET", "/billers", { token }), deps)).json();
+  assertEquals(list.map((b: { serviceId: string }) => b.serviceId), ["ikeja-electric"]);
+  const body = { billerId: "mtn", customerRef: "08031234567" };
+  assertEquals(
+    await errorOf(await handleApiRequest(apiRequest("POST", "/bills/verify", { token, body }), deps)),
+    [404, "unknown_biller"],
+  );
+  assertEquals(await errorOf(await postOrder(deps, body)), [404, "unknown_biller"]);
+  assertEquals(state.orders, []);
+});
+
+Deno.test("an unclear purchase comes back as paying; asking again delivers the token without buying twice", async () => {
+  const opts: FakeOptions = { payResult: { pending: "timeout" } };
+  const { deps, state } = fakeDeps(opts);
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "ab".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+  const confirm = async () =>
+    await (await handleApiRequest(
+      apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+      deps,
+    )).json();
+
+  assertEquals((await confirm()).status, "paying");
+  assertEquals((await confirm()).status, "paying");
+  opts.answer = { providerRef: "p", receipt: { token: "26362054405982757802" } };
+  const done = await confirm();
+  assertEquals([done.status, done.token], ["paid", "26362054405982757802"]);
+  assertEquals(state.calls.filter((c) => c.startsWith("payViaVtpass")).length, 1);
 });

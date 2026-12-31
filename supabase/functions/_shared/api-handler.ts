@@ -22,7 +22,11 @@
 import { CORS_HEADERS, json, readBoundedText, tooManyRequests } from "./http.ts";
 import type { OnchainPayment } from "./payment-event-indexer.ts";
 import type { OrchestrationDeps } from "./payment-orchestration.ts";
+import { resolvePayingOrder } from "./payment-orchestration.ts";
 import { confirmPayment } from "./payment-check.ts";
+import { OrderRaceError } from "./errors.ts";
+import { normalizeNigerianPhone, toLocalPhone } from "./phone.ts";
+import type { MeterType } from "./vtpass.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
 import type { RateLimiter } from "./rate-limit.ts";
 import { verifySessionJwt } from "./supabase-jwt.ts";
@@ -56,6 +60,12 @@ export interface PaymentOrder {
   onchainTxHash: string | null;
   providerRef: string | null;
   failureReason: string | null;
+  /** 234XXXXXXXXXX. Never sent to the client or logged. */
+  payerPhone: string | null;
+  meterType: MeterType | null;
+  /** What the customer types into a prepaid meter. */
+  token: string | null;
+  units: string | null;
   createdAt: string;
   expiresAt: string;
 }
@@ -64,6 +74,8 @@ export interface CreateOrderInput {
   userId: string;
   biller: Biller;
   customerRef: string;
+  payerPhone: string | null;
+  meterType: MeterType | null;
   amountKobo: number;
   assetCode: AssetCode;
   assetAmountStroops: bigint;
@@ -85,6 +97,8 @@ export interface BillVerification {
   /** null for services VTpass doesn't price at verification time (e.g.
    * prepaid electricity, where the payer chooses the amount). */
   amountKobo: number | null;
+  /** The least this meter accepts, when the biller says. */
+  minAmountKobo?: number | null;
 }
 
 export interface ApiStore {
@@ -108,7 +122,9 @@ export interface ApiDeps extends ApiStore {
   quoteTtlSeconds: number;
   maxOrderAmountKobo: number;
   generateOrderRef: () => Uint8Array;
-  verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification>;
+  /** false: we could not buy this, so it must never be offered or quoted. */
+  canSettle(biller: Biller): boolean;
+  verifyBillerCustomer(biller: Biller, customerRef: string, meterType: MeterType | null): Promise<BillVerification>;
   getRates(): Promise<NgnRates>;
   verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<OnchainPayment>;
   /** The SAC address (C...) `pay()` must use for a given asset. The handler
@@ -132,7 +148,8 @@ export class ApiError extends Error {
 /** BigInts are serialized as decimal strings, so `assetAmountStroops` is a
  * string on the wire - never a JS number that could lose precision. */
 function serializeOrder(order: PaymentOrder): Record<string, unknown> {
-  return { ...order, assetAmountStroops: order.assetAmountStroops.toString() };
+  const { payerPhone: _private, ...rest } = order;
+  return { ...rest, assetAmountStroops: order.assetAmountStroops.toString() };
 }
 
 /**
@@ -205,6 +222,49 @@ function requireCustomerRef(body: Record<string, unknown>): string {
     );
   }
   return value;
+}
+
+/** The customer number, checked for what it is. A wrong digit in a phone
+ * number sends airtime to a stranger. */
+function requireRefFor(biller: Biller, body: Record<string, unknown>): string {
+  const ref = requireCustomerRef(body);
+  if (biller.category !== "airtime" && biller.category !== "data") return ref;
+  const phone = normalizeNigerianPhone(ref);
+  if (!phone) {
+    throw new ApiError(400, "Enter a Nigerian mobile number, like 0803 123 4567.", "invalid_request");
+  }
+  return toLocalPhone(phone);
+}
+
+function requireMeterType(biller: Biller, body: Record<string, unknown>): MeterType | null {
+  if (biller.category !== "electricity") return null;
+  if (body.meterType !== "prepaid" && body.meterType !== "postpaid") {
+    throw new ApiError(400, "Choose whether the meter is prepaid or postpaid.", "invalid_request");
+  }
+  return body.meterType;
+}
+
+/** Billers need a Nigerian number. For airtime it is the number topped up. */
+function requirePayerPhone(biller: Biller, body: Record<string, unknown>, customerRef: string): string | null {
+  if (biller.category === "airtime" || biller.category === "data") return normalizeNigerianPhone(customerRef);
+  if (biller.category !== "electricity") return null;
+  const phone = typeof body.phone === "string" ? normalizeNigerianPhone(body.phone) : null;
+  if (!phone) {
+    throw new ApiError(
+      400,
+      "Enter a Nigerian phone number for this meter, like 0803 123 4567.",
+      "invalid_request",
+    );
+  }
+  return phone;
+}
+
+async function requireBiller(deps: ApiDeps, serviceId: string): Promise<Biller> {
+  const biller = await deps.getBillerByServiceId(serviceId);
+  if (!biller || !deps.canSettle(biller)) {
+    throw new ApiError(404, "We do not support that biller.", "unknown_biller");
+  }
+  return biller;
 }
 
 function requireIdempotencyKey(body: Record<string, unknown>): string {
@@ -313,7 +373,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
 
     // GET /billers
     if (req.method === "GET" && segments.length === 1 && segments[0] === "billers") {
-      const billers = await deps.listBillers();
+      const billers = (await deps.listBillers()).filter((b) => deps.canSettle(b));
       return json(
         billers.map((b) => ({
           serviceId: b.serviceId,
@@ -331,11 +391,12 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     if (req.method === "POST" && segments.length === 2 && segments[0] === "bills" && segments[1] === "verify") {
       const body = await readJson(req);
       const serviceId = requireString(body, "billerId");
-      const customerRef = requireCustomerRef(body);
-      const biller = await deps.getBillerByServiceId(serviceId);
-      if (!biller) throw new ApiError(404, "We do not support that biller.", "unknown_biller");
+      requireCustomerRef(body);
+      const biller = await requireBiller(deps, serviceId);
+      const customerRef = requireRefFor(biller, body);
+      const meterType = requireMeterType(biller, body);
 
-      const verification = await deps.verifyBillerCustomer(biller, customerRef);
+      const verification = await deps.verifyBillerCustomer(biller, customerRef, meterType);
       return json(
         {
           billerId: biller.serviceId,
@@ -344,6 +405,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
           customerRef,
           customerName: verification.customerName,
           amountKobo: verification.amountKobo,
+          minAmountKobo: verification.minAmountKobo ?? null,
         },
         200,
       );
@@ -353,7 +415,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     if (req.method === "POST" && segments.length === 1 && segments[0] === "payment-orders") {
       const body = await readJson(req);
       const serviceId = requireString(body, "billerId");
-      const customerRef = requireCustomerRef(body);
+      requireCustomerRef(body);
       const amountKobo = requireAmountKobo(body, deps.maxOrderAmountKobo);
       const assetCode = requireAsset(body);
       const stellarAddress = requireStellarAddress(body, "stellarAddress");
@@ -366,8 +428,10 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       }
       const idempotencyKey = requireIdempotencyKey(body);
 
-      const biller = await deps.getBillerByServiceId(serviceId);
-      if (!biller) throw new ApiError(404, "We do not support that biller.", "unknown_biller");
+      const biller = await requireBiller(deps, serviceId);
+      const customerRef = requireRefFor(biller, body);
+      const meterType = requireMeterType(biller, body);
+      const payerPhone = requirePayerPhone(biller, body, customerRef);
 
       const rates = await deps.getRates();
       const rateNgnPerAsset = assetCode === "XLM" ? rates.xlmToNgn : rates.usdcToNgn;
@@ -381,6 +445,8 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
         userId: user.userId,
         biller,
         customerRef,
+        payerPhone,
+        meterType,
         amountKobo,
         assetCode,
         assetAmountStroops,
@@ -422,6 +488,17 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       // refunded. "quote" and "funded" both proceed: "funded" is the resume
       // path (funds landed and were recorded, but settlement did not
       // complete on the previous attempt - see payment-orchestration.ts).
+      if (order.status === "paying") {
+        // The biller's answer was unclear. Ask again, so that the person
+        // waiting for a token is not waiting for the scheduled job.
+        const row = await deps.orchestration.getOrderByOrderRefHex(order.orderRefHex);
+        try {
+          if (row) await resolvePayingOrder(row, deps.orchestration);
+        } catch (err) {
+          if (!(err instanceof OrderRaceError)) throw err;
+        }
+        return json(serializeOrder((await deps.getOrderForUser(orderId, user.userId)) ?? order), 200);
+      }
       if (order.status !== "quote" && order.status !== "funded") {
         return json(serializeOrder(order), 200);
       }

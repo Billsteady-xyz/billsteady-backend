@@ -13,6 +13,7 @@ import { type PaymentOrderStatus, transition } from "./payment-order-state-machi
 import { OrderRaceError } from "./errors.ts";
 import type { BillPaidEvent } from "./payment-event-indexer.ts";
 import { orderRefToHex } from "./payment-event-indexer.ts";
+import { createRequestId, type MeterType } from "./vtpass.ts";
 
 export interface PaymentOrderRow {
   id: string;
@@ -28,6 +29,11 @@ export interface PaymentOrderRow {
   assetAmountStroops: bigint;
   /** The payment on record, set when the order was funded. */
   onchainTxHash: string | null;
+  /** 234XXXXXXXXXX. Null on orders older than migration 0014. */
+  payerPhone: string | null;
+  meterType: MeterType | null;
+  /** Set when the order moved to `paying`. */
+  providerRequestId: string | null;
 }
 
 export interface VtpassPayResult {
@@ -35,11 +41,18 @@ export interface VtpassPayResult {
   receipt: unknown;
 }
 
+/** `error` is certain: nothing was bought. `pending` is not knowing, and must
+ * never be treated as a failure: the biller may have been paid. */
+export type SettlementResult = VtpassPayResult | { error: string } | { pending: string };
+
 export interface OrchestrationDeps {
   getOrderByOrderRefHex: (orderRefHex: string) => Promise<PaymentOrderRow | null>;
   markOrderFunded: (orderId: string, onchainTxHash: string) => Promise<void>;
-  markOrderPaying: (orderId: string) => Promise<void>;
-  payViaVtpass: (order: PaymentOrderRow) => Promise<VtpassPayResult | { error: string }>;
+  /** Saves `providerRequestId` in the same write, before anything is bought. */
+  markOrderPaying: (orderId: string, providerRequestId: string) => Promise<void>;
+  payViaVtpass: (order: PaymentOrderRow) => Promise<SettlementResult>;
+  /** What became of a purchase already attempted. Buys nothing. */
+  querySettlement: (order: PaymentOrderRow) => Promise<SettlementResult>;
   markOrderPaid: (orderId: string, result: VtpassPayResult) => Promise<void>;
   markOrderFailed: (orderId: string, reason: string) => Promise<void>;
 }
@@ -53,7 +66,45 @@ export type OrchestrationResult =
     /** true when this call moved the order to `failed` (refund owed); absent
      * when it did nothing, e.g. the order had already been settled. */
     recordedFailure?: true;
+    /** true when the biller's answer is unknown and the order was left in
+     * `paying`. resolvePayingOrder() finds out later. */
+    pending?: true;
   };
+
+/** Records the biller's answer for an order in `paying`. */
+async function recordSettlement(
+  orderId: string,
+  result: SettlementResult,
+  deps: OrchestrationDeps,
+): Promise<OrchestrationResult> {
+  if ("pending" in result) {
+    console.error(`settlement: order ${orderId} left in paying: ${result.pending}`);
+    return { ok: false, reason: result.pending, orderId, pending: true };
+  }
+  if ("error" in result) {
+    await deps.markOrderFailed(orderId, result.error);
+    return { ok: false, reason: result.error, orderId, recordedFailure: true };
+  }
+  await deps.markOrderPaid(orderId, result);
+  return { ok: true, orderId };
+}
+
+/**
+ * Finds out what became of an order stuck in `paying`, by asking about the
+ * purchase already made. It never buys again. Safe to run while the original
+ * request is still going: the conditional UPDATEs let one of them through, and
+ * the other throws OrderRaceError.
+ */
+export async function resolvePayingOrder(
+  order: PaymentOrderRow,
+  deps: OrchestrationDeps,
+): Promise<OrchestrationResult> {
+  if (order.status !== "paying") return { ok: false, reason: `order is ${order.status}`, orderId: order.id };
+  if (!order.providerRequestId) {
+    return { ok: false, reason: "no purchase id on record", orderId: order.id, pending: true };
+  }
+  return recordSettlement(order.id, await deps.querySettlement(order), deps);
+}
 
 export async function handleConfirmedOnchainPayment(
   event: BillPaidEvent,
@@ -113,30 +164,20 @@ export async function handleConfirmedOnchainPayment(
   // markOrderPaying is a conditional UPDATE (status = 'funded'); if a
   // concurrent worker already resumed this order, this throws
   // OrderRaceError and the loser must not call VTpass again.
-  await deps.markOrderPaying(order.id);
+  const providerRequestId = createRequestId(order.id);
+  await deps.markOrderPaying(order.id, providerRequestId);
 
   if (opts.refundReason !== undefined) {
     await deps.markOrderFailed(order.id, opts.refundReason);
     return { ok: false, reason: opts.refundReason, orderId: order.id, recordedFailure: true };
   }
 
-  let result: VtpassPayResult | { error: string };
+  let result: SettlementResult;
   try {
-    result = await deps.payViaVtpass(order);
+    result = await deps.payViaVtpass({ ...order, status: "paying", providerRequestId });
   } catch (err) {
-    // A thrown error (network timeout, an unexpected 5xx not wrapped as
-    // VtpassError) must not leave the order stuck in "paying" - record the
-    // failure so it lands in "failed" (refund owed), same as an {error}.
-    const reason = err instanceof Error ? err.message : String(err);
-    await deps.markOrderFailed(order.id, reason);
-    return { ok: false, reason, orderId: order.id, recordedFailure: true };
+    // Not a failure: the purchase may have gone through before this threw.
+    result = { pending: err instanceof Error ? err.message : String(err) };
   }
-
-  if ("error" in result) {
-    await deps.markOrderFailed(order.id, result.error);
-    return { ok: false, reason: result.error, orderId: order.id, recordedFailure: true };
-  }
-
-  await deps.markOrderPaid(order.id, result);
-  return { ok: true, orderId: order.id };
+  return recordSettlement(order.id, result, deps);
 }
