@@ -33,6 +33,7 @@ function order(n: number, overrides: Partial<PaymentOrder> = {}): PaymentOrder {
     meterType: null,
     token: null,
     units: null,
+    refundTxHashes: [],
     createdAt: "2026-11-11T10:00:00.000Z",
     expiresAt: "2026-11-11T10:10:00.000Z",
     ...overrides,

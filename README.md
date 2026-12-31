@@ -178,7 +178,7 @@ to do with its report.
 ### What was and wasn't verified, precisely
 
 Docker is still not installed on this machine, so `supabase start` doesn't
-work here. All fourteen migrations and all ten RLS/schema test files in
+work here. All fifteen migrations and all eleven RLS/schema test files in
 `supabase/tests/` were run
 together, in sequence, for real, against a throwaway native PostgreSQL 15
 cluster with a stand-in `auth` schema/roles —

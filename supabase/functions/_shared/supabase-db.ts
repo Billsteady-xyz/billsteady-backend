@@ -57,6 +57,7 @@ export interface PaymentOrderDbRow {
   provider_request_id: string | null;
   receipt_token: string | null;
   receipt_units: string | null;
+  refunds: Array<{ refund_tx_hash: string }>;
   created_at: string;
   expires_at: string;
 }
@@ -95,6 +96,7 @@ const ORDER_COLUMNS = [
   "provider_request_id",
   "receipt_token:receipt->>token",
   "receipt_units:receipt->>units",
+  "refunds(refund_tx_hash)",
   "created_at",
   "expires_at",
 ].join(",");
@@ -129,6 +131,7 @@ function toPaymentOrder(row: PaymentOrderDbRow): PaymentOrder {
     meterType: row.meter_type,
     token: row.receipt_token,
     units: row.receipt_units,
+    refundTxHashes: row.refunds.map((r) => r.refund_tx_hash),
     createdAt: row.created_at,
     expiresAt: row.expires_at,
   };
