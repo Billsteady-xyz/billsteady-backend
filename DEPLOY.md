@@ -170,19 +170,21 @@ Changing a token address: unschedule `reconcile` first, deploy `api` and
 `reconcile` together, then schedule it again. While the two disagree, one could
 record a refund for a payment the other settles.
 
-Once the money is returned, close the issue. A finding:
+**Check that it was not already returned, send it, then record it.** Nothing here
+sends money. From the settlement wallet, return the same token and amount to
+`payer`, check the transaction in a block explorer, then:
 
 ```sql
-update public.payment_findings set resolved_at = now()
-where order_id = '<order_id>' and tx_hash = '<tx_hash>' and resolved_at is null;
+-- has it been returned already?
+select * from public.refunds where order_id = '<order_id>';
+
+select public.record_refund('<order_id>', '<tx_hash>', '<refund transaction hash>');
 ```
 
-A failed order:
-
-```sql
-update public.payment_orders set status = 'refunded'
-where id = '<order_id>' and status = 'failed';
-```
+`<tx_hash>` is the one in the list. This closes the issue and shows the refund to
+the user. It refuses a payment that was already refunded, one that is not owed a
+refund, and a refund hash used before, so send each refund as its own
+transaction. An order cannot be marked `refunded` any other way.
 
 A scan gap, once you have looked at those ledgers (if `reconcile` was stuck, one
 outage can leave several `missed_ledgers` rows with the same start; the widest
@@ -256,6 +258,11 @@ on-chain and records the order. Settlement is stubbed in demo mode.
 Apply the migration, then deploy the web app, then the functions. The new
 `api` requires a meter type and a phone number for electricity, which the old
 web app does not send; the old `api` ignores them when the new app does.
+
+## Upgrading to refund records (migration 0015)
+
+Apply the migration before deploying `api` and `reconcile`: both read the new
+`refunds` table and fail without it.
 
 ## Going to real settlement
 

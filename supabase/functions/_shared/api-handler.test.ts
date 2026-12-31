@@ -173,6 +173,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
         meterType: input.meterType,
         token: null,
         units: null,
+        refundTxHashes: [],
         createdAt: now.toISOString(),
         expiresAt: input.expiresAt.toISOString(),
       };

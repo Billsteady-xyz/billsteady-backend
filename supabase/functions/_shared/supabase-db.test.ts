@@ -71,6 +71,7 @@ function orderRow(overrides: Partial<PaymentOrderDbRow> = {}): PaymentOrderDbRow
     provider_request_id: null,
     receipt_token: null,
     receipt_units: null,
+    refunds: [],
     created_at: "2026-11-11T10:00:00.000Z",
     expires_at: "2026-11-11T10:10:00.000Z",
     ...overrides,
@@ -345,6 +346,15 @@ Deno.test("createOrder: the same key with another phone or meter type is a diffe
     const err = await assertRejects(() => createApiStore(client, NO_PAY).createOrder(createInput(change)), ApiError);
     assertEquals(err.code, "idempotency_conflict");
   }
+});
+
+Deno.test("a refund's transaction reaches the order", async () => {
+  const { client, calls } = fakeClient({
+    select: () => [orderRow({ status: "refunded", refunds: [{ refund_tx_hash: "ab" }] })],
+  });
+  const [order] = await createApiStore(client, NO_PAY).listOrders(USER_ID, 50);
+  assertEquals(order.refundTxHashes, ["ab"]);
+  assert(String(calls[0].params.select).includes("refunds(refund_tx_hash)"));
 });
 
 // --- createReconcileStore ---------------------------------------------------
