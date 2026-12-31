@@ -26,6 +26,7 @@ import { resolvePayingOrder } from "./payment-orchestration.ts";
 import { confirmPayment } from "./payment-check.ts";
 import { OrderRaceError } from "./errors.ts";
 import { normalizeNigerianPhone, toLocalPhone } from "./phone.ts";
+import { clientIp } from "./rate-limit.ts";
 import type { MeterType } from "./vtpass.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
 import type { RateLimiter } from "./rate-limit.ts";
@@ -86,6 +87,8 @@ export interface CreateOrderInput {
   idempotencyKey: string;
   stellarAddress: string;
   expiresAt: Date;
+  /** Set when this pays someone's "ask for light" request. */
+  watchKey: string | null;
 }
 
 export interface CreateOrderResult {
@@ -110,6 +113,8 @@ export interface ApiStore {
   listOrders(userId: string, limit: number): Promise<PaymentOrder[]>;
   getOrderForUser(orderId: string, userId: string): Promise<PaymentOrder | null>;
   hasFinding(orderId: string, txHash: string): Promise<boolean>;
+  /** Payments (never mere quotes) made for one request, newest first. */
+  listRequestPayments(watchKey: string, serviceId: string, customerRef: string): Promise<PaymentOrder[]>;
   orchestration: OrchestrationDeps;
 }
 
@@ -319,6 +324,22 @@ function requireStellarAddress(body: Record<string, unknown>, field: string): st
   return value;
 }
 
+/** Hex of 32 bytes: a request's secret, or the SHA-256 of one. */
+const KEY_RE = /^[0-9a-f]{64}$/;
+
+function optionalWatchKey(body: Record<string, unknown>): string | null {
+  if (body.watchKey === undefined || body.watchKey === null) return null;
+  if (typeof body.watchKey !== "string" || !KEY_RE.test(body.watchKey)) {
+    throw new ApiError(400, "This request link is damaged. Ask for a new one.", "invalid_request");
+  }
+  return body.watchKey;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TX_HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -359,15 +380,71 @@ function rateGroup(method: string, segments: string[]): keyof typeof RATE_LIMITS
   return "order";
 }
 
+/** Mobile networks put many homes behind one address, so this is loose. */
+const PUBLIC_LIMIT_PER_IP = 300;
+/** The page asks every 10 seconds. */
+const STATUS_LIMIT_PER_REQUEST = 30;
+
+/**
+ * The two routes for someone asking a relative to pay, who has no wallet and
+ * so no session. They read only. What stands in for a session is a 256-bit
+ * secret that never leaves that person's phone except to be checked here.
+ */
+async function handlePublicRequest(req: Request, segments: string[], deps: ApiDeps): Promise<Response> {
+  const ip = clientIp(req);
+  if (ip) {
+    const rate = await deps.rateLimit(`api:public:${ip}`, PUBLIC_LIMIT_PER_IP, RATE_WINDOW_SECONDS);
+    if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
+  }
+
+  // GET /requests/billers
+  if (req.method === "GET" && segments.length === 2 && segments[1] === "billers") {
+    const billers = (await deps.listBillers()).filter((b) => b.category === "electricity" && deps.canSettle(b));
+    return json(billers.map((b) => ({ serviceId: b.serviceId, displayName: b.displayName })), 200);
+  }
+
+  // POST /requests/status. POST so that the secret stays out of URLs and logs.
+  if (req.method === "POST" && segments.length === 2 && segments[1] === "status") {
+    const body = await readJson(req);
+    const secret = requireString(body, "secret");
+    if (!KEY_RE.test(secret)) throw new ApiError(400, "This request is damaged. Please make a new one.", "invalid_request");
+    const serviceId = requireString(body, "billerId");
+    const customerRef = requireCustomerRef(body);
+
+    const watchKey = await sha256Hex(secret);
+    const rate = await deps.rateLimit(`api:request:${watchKey}`, STATUS_LIMIT_PER_REQUEST, RATE_WINDOW_SECONDS);
+    if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
+
+    const payments = await deps.listRequestPayments(watchKey, serviceId, customerRef);
+    // No wallet address and no transaction: on a public ledger either one
+    // would show the family everything the payer owns.
+    return json(
+      {
+        payments: payments.map((p) => ({
+          status: p.status,
+          amountKobo: p.amountKobo,
+          token: p.token,
+          units: p.units,
+          createdAt: p.createdAt,
+        })),
+      },
+      200,
+    );
+  }
+
+  throw new ApiError(404, "not found", "not_found");
+}
+
 export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
   try {
+    const segments = routePath(new URL(req.url).pathname).split("/").filter(Boolean);
+    if (segments[0] === "requests") return await handlePublicRequest(req, segments, deps);
+
     const user = await authenticate(req, deps.jwtSecret, deps.jwtIssuer);
-    const url = new URL(req.url);
-    const segments = routePath(url.pathname).split("/").filter(Boolean);
 
     const group = rateGroup(req.method, segments);
     const rate = await deps.rateLimit(`api:${group}:${user.userId}`, RATE_LIMITS[group], RATE_WINDOW_SECONDS);
@@ -435,6 +512,16 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       const meterType = requireMeterType(biller, body);
       const payerPhone = requirePayerPhone(biller, body, customerRef);
 
+      // Two relatives can open the same link. Failed and refunded payments
+      // bought nothing, so those leave the request open.
+      const watchKey = optionalWatchKey(body);
+      if (watchKey) {
+        const earlier = await deps.listRequestPayments(watchKey, biller.serviceId, customerRef);
+        if (earlier.some((p) => p.status !== "failed" && p.status !== "refunded")) {
+          throw new ApiError(409, "Someone has already paid this request. Nothing was taken from you.", "request_already_paid");
+        }
+      }
+
       const rates = await deps.getRates();
       const rateNgnPerAsset = assetCode === "XLM" ? rates.xlmToNgn : rates.usdcToNgn;
       const assetAmountStroops = koboToAssetStroops(BigInt(amountKobo), rateNgnPerAsset);
@@ -457,6 +544,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
         idempotencyKey,
         stellarAddress,
         expiresAt: new Date(now.getTime() + deps.quoteTtlSeconds * 1000),
+        watchKey,
       });
       return json(serializeOrder(order), created ? 201 : 200);
     }

@@ -183,6 +183,13 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
       return { order, created: true };
     },
 
+    async listRequestPayments(watchKey: string, serviceId: string, customerRef: string) {
+      const ids = [...state.idempotency.values()].filter((v) => v.input.watchKey === watchKey).map((v) => v.order.id);
+      return state.orders.filter((o) =>
+        ids.includes(o.id) && o.status !== "quote" && o.billerServiceId === serviceId && o.customerRef === customerRef
+      );
+    },
+
     async listOrders(userId: string, limit: number) {
       return state.orders.filter((o) => state.owners.get(o.id) === userId).slice(0, limit);
     },
@@ -1062,4 +1069,95 @@ Deno.test("an unclear purchase comes back as paying; asking again delivers the t
   const done = await confirm();
   assertEquals([done.status, done.token], ["paid", "26362054405982757802"]);
   assertEquals(state.calls.filter((c) => c.startsWith("payViaVtpass")).length, 1);
+});
+
+// --- ask for light ---------------------------------------------------------
+
+const SECRET = "5e".repeat(32);
+const watchKeyOf = async (secret: string) =>
+  Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret))))
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+const askStatus = (deps: ApiDeps, body: Record<string, unknown> = {}) =>
+  handleApiRequest(
+    apiRequest("POST", "/requests/status", {
+      body: { secret: SECRET, billerId: "ikeja-electric", customerRef: "04521", ...body },
+    }),
+    deps,
+  );
+
+Deno.test("ask for light: the asker sees the token, and nothing that identifies the payer's wallet", async () => {
+  const { deps, state } = fakeDeps();
+  const watchKey = await watchKeyOf(SECRET);
+  await createOrderFor(deps, await tokenFor(USER_A), { watchKey });
+  // A price that was only looked at is not a payment.
+  assertEquals(await (await askStatus(deps)).json(), { payments: [] });
+
+  Object.assign(state.orders[0], { status: "paid", token: "1234", units: "9 kWh", onchainTxHash: "ab".repeat(32) });
+  const res = await askStatus(deps);
+  assertEquals(res.status, 200);
+  const text = await res.text();
+  const [payment] = JSON.parse(text).payments;
+  assertEquals(Object.keys(payment).sort(), ["amountKobo", "createdAt", "status", "token", "units"]);
+  assertEquals(payment.token, "1234");
+  for (const secret of [USER_A.address, "ab".repeat(32), "2348031234567", watchKey]) assert(!text.includes(secret));
+});
+
+Deno.test("ask for light: the key in the link, another meter, or another secret opens nothing", async () => {
+  const { deps, state } = fakeDeps();
+  const watchKey = await watchKeyOf(SECRET);
+  await createOrderFor(deps, await tokenFor(USER_A), { watchKey });
+  Object.assign(state.orders[0], { status: "paid", token: "1234" });
+  for (const body of [{ secret: watchKey }, { secret: "77".repeat(32) }, { customerRef: "999" }, { billerId: "mtn" }]) {
+    assertEquals(await (await askStatus(deps, body)).json(), { payments: [] });
+  }
+  for (const secret of ["", "short", 5, null, "5E".repeat(32), ["5e".repeat(32)]]) {
+    assertEquals((await askStatus(deps, { secret })).status, 400);
+  }
+});
+
+Deno.test("ask for light: a second relative is stopped, unless the first payment bought nothing", async () => {
+  const { deps, state } = fakeDeps();
+  const watchKey = await watchKeyOf(SECRET);
+  const first = await createOrderFor(deps, await tokenFor(USER_A), { watchKey });
+  const second = async (extra: Record<string, unknown> = {}) =>
+    await handleApiRequest(
+      apiRequest("POST", "/payment-orders", {
+        token: await tokenFor(USER_B),
+        body: {
+          billerId: "ikeja-electric", customerRef: "04521", meterType: "prepaid", phone: "0803 123 4567",
+          amountKobo: 500000, assetCode: "XLM", stellarAddress: USER_B.address,
+          idempotencyKey: crypto.randomUUID(), watchKey, ...extra,
+        },
+      }),
+      deps,
+    );
+  for (const status of ["funded", "paying", "paid"] as const) {
+    state.orders.find((o) => o.id === first.id)!.status = status;
+    const res = await second();
+    assertEquals(res.status, 409);
+    assertEquals((await res.json()).code, "request_already_paid");
+  }
+  // Someone who pays a different meter with this key blocks nobody.
+  assertEquals((await second({ customerRef: "777" })).status, 201);
+  for (const status of ["failed", "refunded"] as const) {
+    state.orders.find((o) => o.id === first.id)!.status = status;
+    assertEquals((await second()).status, 201);
+  }
+  assertEquals((await second({ watchKey: "nonsense" })).status, 400);
+});
+
+Deno.test("ask for light: public routes list only electricity, are rate limited, and open nothing else", async () => {
+  const { deps, state } = fakeDeps();
+  const list = await handleApiRequest(apiRequest("GET", "/requests/billers"), deps);
+  assertEquals(await list.json(), [{ serviceId: "ikeja-electric", displayName: "Ikeja Electric" }]);
+  for (const [method, path] of [["GET", "/requests"], ["GET", "/requests/status"], ["POST", "/requests/billers"], ["GET", "/requests/../payment-orders"], ["GET", "/billers"], ["GET", "/payment-orders"]]) {
+    const { status } = await handleApiRequest(apiRequest(method, path), deps);
+    assert(status === 404 || status === 401, `${method} ${path} gave ${status}`);
+  }
+
+  const limited = fakeDeps({ maxHits: 1 });
+  assertEquals((await askStatus(limited.deps)).status, 200);
+  assertEquals((await askStatus(limited.deps)).status, 429);
+  assert(!limited.state.limited.some((key) => key.includes(SECRET)), "the secret must not be stored as a counter key");
+  assertEquals(state.calls, []);
 });

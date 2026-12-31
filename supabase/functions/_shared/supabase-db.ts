@@ -284,6 +284,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         asset_amount_stroops: input.assetAmountStroops.toString(),
         rate_ngn_per_asset: input.rateNgnPerAsset,
         expires_at: input.expiresAt.toISOString(),
+        watch_key: input.watchKey,
       };
 
       try {
@@ -320,6 +321,19 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         status: "neq.quote",
         order: "created_at.desc",
         limit,
+      });
+      return rows.map(toPaymentOrder);
+    },
+
+    async listRequestPayments(watchKey: string, serviceId: string, customerRef: string) {
+      const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
+        select: ORDER_COLUMNS,
+        watch_key: `eq.${watchKey}`,
+        biller_service_id: `eq.${serviceId}`,
+        customer_ref: `eq.${customerRef}`,
+        status: "neq.quote",
+        order: "created_at.desc",
+        limit: 5,
       });
       return rows.map(toPaymentOrder);
     },
