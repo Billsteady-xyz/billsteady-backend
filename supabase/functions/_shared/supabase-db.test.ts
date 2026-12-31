@@ -102,6 +102,7 @@ function createInput(overrides: Partial<CreateOrderInput> = {}): CreateOrderInpu
     idempotencyKey: "key-1",
     stellarAddress: ADDRESS,
     expiresAt: new Date("2026-11-11T10:10:00.000Z"),
+    watchKey: null,
     ...overrides,
   };
 }
@@ -355,6 +356,19 @@ Deno.test("a refund's transaction reaches the order", async () => {
   const [order] = await createApiStore(client, NO_PAY).listOrders(USER_ID, 50);
   assertEquals(order.refundTxHashes, ["ab"]);
   assert(String(calls[0].params.select).includes("refunds(refund_tx_hash)"));
+});
+
+Deno.test("a request's payments are looked up by key, biller and meter, never as mere quotes", async () => {
+  const { client, calls } = fakeClient({ insert: () => [orderRow()], select: () => [orderRow({ status: "paid" })] });
+  const store = createApiStore(client, NO_PAY);
+  await store.createOrder(createInput({ watchKey: "ab".repeat(32) }));
+  assertEquals((calls[0].body as Record<string, unknown>).watch_key, "ab".repeat(32));
+  await store.listRequestPayments("ab".repeat(32), "ikeja-electric", "04521");
+  const { params } = calls[1];
+  assertEquals(params.watch_key, `eq.${"ab".repeat(32)}`);
+  assertEquals(params.biller_service_id, "eq.ikeja-electric");
+  assertEquals(params.customer_ref, "eq.04521");
+  assertEquals(params.status, "neq.quote");
 });
 
 // --- createReconcileStore ---------------------------------------------------

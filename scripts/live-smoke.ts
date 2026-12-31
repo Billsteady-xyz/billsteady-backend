@@ -77,7 +77,17 @@ check("GET /api/payment-orders with session", list0.status === 200 && Array.isAr
 const ver = await call("POST", "/api/bills/verify", { billerId: "ikeja-electric", customerRef: "45012345678", meterType: "prepaid" }, token);
 check("POST /api/bills/verify (demo stub)", ver.status === 200, `${ver.status} ${ver.text.slice(0, 200)}`);
 const idem = crypto.randomUUID();
-const quoteBody = { billerId: "ikeja-electric", customerRef: "45012345678", meterType: "prepaid", phone: "08031234567", amountKobo: 100000, assetCode: "XLM", stellarAddress: payer.publicKey(), idempotencyKey: idem };
+
+// Ask for light: someone with no session holds `secret`; the payer sends its hash.
+const secret = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+const watchKey = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret))).toString("hex");
+const askStatus = (s: string) => call("POST", "/api/requests/status", { secret: s, billerId: "ikeja-electric", customerRef: "45012345678" });
+const askBillers = await call("GET", "/api/requests/billers");
+check("GET /api/requests/billers without session", askBillers.status === 200 && askBillers.json?.length > 0, `${askBillers.status}`);
+const before = await askStatus(secret);
+check("a new request has no payments", before.status === 200 && before.json?.payments?.length === 0, `${before.status} ${before.text.slice(0, 120)}`);
+
+const quoteBody = { watchKey, billerId: "ikeja-electric", customerRef: "45012345678", meterType: "prepaid", phone: "08031234567", amountKobo: 100000, assetCode: "XLM", stellarAddress: payer.publicKey(), idempotencyKey: idem };
 const quote = await call("POST", "/api/payment-orders", quoteBody, token);
 check("POST /api/payment-orders creates a quote", quote.status === 201, `${quote.status} ${quote.text.slice(0, 300)}`);
 const again = await call("POST", "/api/payment-orders", quoteBody, token);
@@ -117,6 +127,15 @@ check("replayed confirmation is idempotent", conf2.status === 200 && conf2.json?
 const list1 = await call("GET", "/api/payment-orders", undefined, token);
 const row = list1.json?.find?.((o: any) => o.id === order.id);
 check("order appears in history with tx hash", row?.onchainTxHash === sent.hash || JSON.stringify(row ?? {}).includes(sent.hash), `status=${row?.status}`);
+
+const after = await askStatus(secret);
+const got = after.json?.payments?.[0];
+check("the asker sees the token", got?.status === "paid" && Boolean(got?.token), after.text.slice(0, 200));
+check("the asker does not see the payer's wallet or transaction", !after.text.includes(payer.publicKey()) && !after.text.includes(sent.hash));
+const withHash = await askStatus(watchKey);
+check("the hash in the link opens nothing", withHash.status === 200 && withHash.json?.payments?.length === 0, `${withHash.status}`);
+const twice = await call("POST", "/api/payment-orders", { ...quoteBody, idempotencyKey: crypto.randomUUID() }, token);
+check("a second payment for the same request is refused", twice.status === 409 && twice.json?.code === "request_already_paid", `${twice.status} ${twice.json?.code}`);
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILED`);
 Deno.exit(failures === 0 ? 0 : 1);

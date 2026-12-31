@@ -264,6 +264,11 @@ web app does not send; the old `api` ignores them when the new app does.
 Apply the migration before deploying `api` and `reconcile`: both read the new
 `refunds` table and fail without it.
 
+## Upgrading to "ask for light" (migration 0016)
+
+Apply the migration, deploy `api`, then the web app. `api` writes the new column
+on every order and fails without it. The old web app keeps working.
+
 ## Going to real settlement
 
 Try VTpass's sandbox first, on testnet: `BILLSTEADY_DEMO_MODE=false`,
