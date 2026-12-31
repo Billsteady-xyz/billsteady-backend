@@ -432,3 +432,8 @@ verify_jwt = false
 
 [functions.sep10-auth]
 verify_jwt = false
+
+# Called by a scheduler with RECONCILE_SECRET, which the function checks
+# itself (and refuses to run without). It is not a Supabase JWT.
+[functions.reconcile]
+verify_jwt = false

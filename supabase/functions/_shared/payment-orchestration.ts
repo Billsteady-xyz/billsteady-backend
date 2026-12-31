@@ -10,6 +10,7 @@
 // has no code path that reaches payViaVtpass without markOrderFunded having
 // already resolved - see payment-orchestration.test.ts's ordering assertion.
 import { type PaymentOrderStatus, transition } from "./payment-order-state-machine.ts";
+import { OrderRaceError } from "./errors.ts";
 import type { BillPaidEvent } from "./payment-event-indexer.ts";
 import { orderRefToHex } from "./payment-event-indexer.ts";
 
@@ -25,6 +26,8 @@ export interface PaymentOrderRow {
   amountKobo: number;
   assetCode: "XLM" | "USDC";
   assetAmountStroops: bigint;
+  /** The payment on record, set when the order was funded. */
+  onchainTxHash: string | null;
 }
 
 export interface VtpassPayResult {
@@ -43,12 +46,25 @@ export interface OrchestrationDeps {
 
 export type OrchestrationResult =
   | { ok: true; orderId: string }
-  | { ok: false; reason: string; orderId?: string };
+  | {
+    ok: false;
+    reason: string;
+    orderId?: string;
+    /** true when this call moved the order to `failed` (refund owed); absent
+     * when it did nothing, e.g. the order had already been settled. */
+    recordedFailure?: true;
+  };
 
 export async function handleConfirmedOnchainPayment(
   event: BillPaidEvent,
   onchainTxHash: string,
   deps: OrchestrationDeps,
+  opts: {
+    /** Set when the payment is real but must not be settled (it arrived
+     * after the quote expired). The order still walks funded -> paying ->
+     * failed so the money is on record, but the biller is never called. */
+    refundReason?: string;
+  } = {},
 ): Promise<OrchestrationResult> {
   const orderRefHex = orderRefToHex(event.orderRef);
   const order = await deps.getOrderByOrderRefHex(orderRefHex);
@@ -65,6 +81,7 @@ export async function handleConfirmedOnchainPayment(
   //               an RPC re-poll, or a client retry). Resume from here
   //               rather than abandon the order in a stuck "funded" state:
   //               the one rule is that once funds land, we settle or refund.
+  //               Only for the payment on record: see the hash check below.
   // - anything past "funded" -> already settled or refunded; never call
   //               VTpass again on a redelivered event.
   let status = order.status;
@@ -79,6 +96,11 @@ export async function handleConfirmedOnchainPayment(
     status = "funded";
   } else if (status !== "funded") {
     return { ok: false, reason: `order already ${status}`, orderId: order.id };
+  } else if (order.onchainTxHash !== onchainTxHash) {
+    // Funded by a different payment. `opts` was decided from THIS payment,
+    // so acting on it would let a late one fail an order that a timely one
+    // funded (or the reverse). The payment on record decides.
+    throw new OrderRaceError(order.id, "paying");
   }
 
   const toPaying = transition(status, "paying");
@@ -93,6 +115,11 @@ export async function handleConfirmedOnchainPayment(
   // OrderRaceError and the loser must not call VTpass again.
   await deps.markOrderPaying(order.id);
 
+  if (opts.refundReason !== undefined) {
+    await deps.markOrderFailed(order.id, opts.refundReason);
+    return { ok: false, reason: opts.refundReason, orderId: order.id, recordedFailure: true };
+  }
+
   let result: VtpassPayResult | { error: string };
   try {
     result = await deps.payViaVtpass(order);
@@ -102,12 +129,12 @@ export async function handleConfirmedOnchainPayment(
     // failure so it lands in "failed" (refund owed), same as an {error}.
     const reason = err instanceof Error ? err.message : String(err);
     await deps.markOrderFailed(order.id, reason);
-    return { ok: false, reason, orderId: order.id };
+    return { ok: false, reason, orderId: order.id, recordedFailure: true };
   }
 
   if ("error" in result) {
     await deps.markOrderFailed(order.id, result.error);
-    return { ok: false, reason: result.error, orderId: order.id };
+    return { ok: false, reason: result.error, orderId: order.id, recordedFailure: true };
   }
 
   await deps.markOrderPaid(order.id, result);

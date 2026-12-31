@@ -37,6 +37,7 @@ function verifierFor(
           events: [{
             type: "contract",
             ledger: 100,
+            ledgerClosedAt: "2026-11-11T10:05:00Z",
             txHash: TX_HASH,
             ...event,
           }],

@@ -10,7 +10,7 @@ import {
   handleApiRequest,
   routePath,
 } from "./api-handler.ts";
-import type { BillPaidEvent } from "./payment-event-indexer.ts";
+import type { OnchainPayment } from "./payment-event-indexer.ts";
 import type { VtpassPayResult } from "./payment-orchestration.ts";
 import { issueSessionJwt } from "./supabase-jwt.ts";
 import { OrderRaceError } from "./errors.ts";
@@ -53,13 +53,15 @@ function hexToBytes(hex: string): Uint8Array {
   return bytes;
 }
 
-function eventFor(refHex = "11".repeat(32), overrides: Partial<BillPaidEvent> = {}): BillPaidEvent {
+function eventFor(refHex = "11".repeat(32), overrides: Partial<OnchainPayment> = {}): OnchainPayment {
   return {
     payer: USER_A.address,
     billerId: "ikeja_electric",
     orderRef: hexToBytes(refHex),
     amountStroops: 123_333_334n,
     token: USDC_TOKEN,
+    txHash: "00".repeat(32),
+    ledgerClosedAt: new Date("2026-11-11T10:05:00.000Z"),
     ...overrides,
   };
 }
@@ -68,17 +70,21 @@ interface FakeState {
   orders: PaymentOrder[];
   owners: Map<string, string>;
   idempotency: Map<string, { order: PaymentOrder; input: CreateOrderInput }>;
-  events: Map<string, BillPaidEvent>;
+  events: Map<string, OnchainPayment>;
   calls: string[];
+  limited: string[];
+  hits: Map<string, number>;
 }
 
 interface FakeOptions {
+  /** Overrides every route's limit with a smaller one. */
+  maxHits?: number;
   billers?: Biller[];
   rates?: { xlmToNgn: number; usdcToNgn: number };
   now?: Date;
   quoteTtlSeconds?: number;
   verify?: (biller: Biller, customerRef: string) => Promise<BillVerification>;
-  events?: Map<string, BillPaidEvent>;
+  events?: Map<string, OnchainPayment>;
   payResult?: VtpassPayResult | { error: string };
 }
 
@@ -89,6 +95,8 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     idempotency: new Map(),
     events: opts.events ?? new Map(),
     calls: [],
+    limited: [],
+    hits: new Map(),
   };
   const billers = opts.billers ?? [IKEJA, MTN];
   const now = opts.now ?? new Date("2026-11-11T10:00:00.000Z");
@@ -99,10 +107,20 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     jwtIssuer: "billsteady-test",
     now: () => now,
     quoteTtlSeconds: opts.quoteTtlSeconds ?? 600,
+    maxOrderAmountKobo: 10_000_000,
     expectedTokenAddress: (assetCode) => (assetCode === "XLM" ? XLM_TOKEN : USDC_TOKEN),
     // Unique per call, like the real crypto.getRandomValues-based generator -
     // two orders must never share an order_ref (the DB enforces UNIQUE too).
     generateOrderRef: () => orderRef(++refCounter),
+    rateLimit: async (key, limit) => {
+      state.limited.push(key);
+      const hits = (state.hits.get(key) ?? 0) + 1;
+      state.hits.set(key, hits);
+      return hits <= Math.min(limit, opts.maxHits ?? Infinity)
+        ? { allowed: true, retryAfterSeconds: 0 }
+        : { allowed: false, retryAfterSeconds: 37 };
+    },
+    hasFinding: () => Promise.resolve(false),
     listBillers: async () => billers,
     getBillerByServiceId: async (id) => billers.find((b) => b.serviceId === id) ?? null,
     verifyBillerCustomer: opts.verify ??
@@ -114,7 +132,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
     verifyOnchainPayment: async (txHash) => {
       const event = state.events.get(txHash);
       if (!event) throw new ApiError(400, "transaction not found on-chain", "onchain_verification_failed");
-      return event;
+      return { ...event, txHash };
     },
 
     async createOrder(input: CreateOrderInput): Promise<CreateOrderResult> {
@@ -179,6 +197,7 @@ function fakeDeps(opts: FakeOptions = {}): { deps: ApiDeps; state: FakeState } {
           amountKobo: order.amountKobo,
           assetCode: order.assetCode,
           assetAmountStroops: order.assetAmountStroops,
+          onchainTxHash: order.onchainTxHash,
         };
       },
       async markOrderFunded(id: string, txHash: string) {
@@ -409,7 +428,7 @@ Deno.test("POST /payment-orders: reusing a key with different terms is a 409", a
       body: {
         billerId: "ikeja-electric",
         customerRef: "04521",
-        amountKobo: 999,
+        amountKobo: 1850001,
         assetCode: "USDC",
         stellarAddress: USER_A.address,
         idempotencyKey: "same-key",
@@ -525,7 +544,7 @@ Deno.test("POST /:id/onchain-confirmed: rejects a mismatched order_ref and never
 });
 
 Deno.test("POST /:id/onchain-confirmed: rejects underpayment, a different payer, biller and asset", async () => {
-  const cases: Array<{ patch: Partial<BillPaidEvent>; code: string }> = [
+  const cases: Array<{ patch: Partial<OnchainPayment>; code: string }> = [
     { patch: { amountStroops: 123_333_333n }, code: "underpaid" },
     { patch: { payer: USER_B.address }, code: "payer_mismatch" },
     { patch: { billerId: "mtn" }, code: "biller_mismatch" },
@@ -692,4 +711,255 @@ Deno.test("ApiError is a real Error subclass (so `instanceof` survives bundling)
   assert(err instanceof Error);
   assertEquals(err.status, 409);
   assertEquals(err.code, "y");
+});
+
+Deno.test("POST /:id/onchain-confirmed: a payment made after expiry + grace is recorded, never settled, refund owed", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token); // expires 10:10, grace to 10:15
+  const txHash = "b1".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex, { ledgerClosedAt: new Date("2026-11-11T10:15:01.000Z") }));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  const updated = await res.json();
+  assertEquals(updated.status, "failed");
+  assertEquals(updated.onchainTxHash, txHash);
+  assert(updated.failureReason.includes("owed a full refund"));
+  assertEquals(state.calls, [
+    `markOrderFunded(${order.id})`,
+    `markOrderPaying(${order.id})`,
+    `markOrderFailed(${order.id})`,
+  ]);
+});
+
+Deno.test("POST /:id/onchain-confirmed: a timely payment confirmed days late still settles", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  deps.now = () => new Date("2026-11-14T10:00:00.000Z");
+  const txHash = "b2".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals((await res.json()).status, "paid");
+});
+
+Deno.test("POST /:id/onchain-confirmed: a funded order resumes from its recorded payment, not a newly named one", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const { id, orderRefHex } = await createOrderFor(deps, token);
+  const recorded = "b3".repeat(32);
+  const second = "b4".repeat(32);
+  const row = state.orders.find((o) => o.id === id)!;
+  row.status = "funded";
+  row.onchainTxHash = recorded;
+  state.events.set(recorded, eventFor(orderRefHex));
+  state.events.set(second, eventFor(orderRefHex, { ledgerClosedAt: new Date("2026-12-01T00:00:00.000Z") }));
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${id}/onchain-confirmed`, { token, body: { txHash: second } }),
+    deps,
+  );
+  const updated = await res.json();
+  assertEquals(updated.status, "paid");
+  assertEquals(updated.onchainTxHash, recorded);
+});
+
+Deno.test("rate limit: over the limit is a 429 the browser can read, and does no work", async () => {
+  const { deps, state } = fakeDeps({ maxHits: 1 });
+  const token = await tokenFor(USER_A);
+  await createOrderFor(deps, token);
+  const res = await handleApiRequest(
+    apiRequest("POST", "/payment-orders", { token, body: { billerId: "ikeja-electric" } }),
+    deps,
+  );
+  assertEquals(res.status, 429);
+  assertEquals((await res.json()).code, "rate_limited");
+  assertEquals(res.headers.get("retry-after"), "37");
+  assertEquals(res.headers.get("access-control-allow-origin"), "*");
+  assert(res.headers.get("access-control-expose-headers")?.toLowerCase().includes("retry-after"));
+  assertEquals(state.orders.length, 1);
+});
+
+Deno.test("rate limit: counted per user and per route group, so confirming is never starved", async () => {
+  const { deps } = fakeDeps({ maxHits: 1 });
+  const a = await tokenFor(USER_A);
+  const verify = (token: string) =>
+    handleApiRequest(
+      apiRequest("POST", "/bills/verify", { token, body: { billerId: "mtn", customerRef: "0801" } }),
+      deps,
+    ).then((r) => r.status);
+  assertEquals(await verify(a), 200);
+  assertEquals(await verify(a), 429);
+  assertEquals(await verify(await tokenFor(USER_B)), 200);
+
+  const order = await createOrderFor(deps, a);
+  const confirm = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token: a, body: { txHash: "nope" } }),
+    deps,
+  );
+  assertEquals(confirm.status, 400, "reached the handler, not the limiter");
+});
+
+Deno.test("rate limit: a paid user can retry confirmation many times a minute", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  for (let i = 0; i < 100; i++) {
+    const res = await handleApiRequest(
+      apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash: "cc".repeat(32) } }),
+      deps,
+    );
+    assertEquals((await res.json()).code, "onchain_verification_failed");
+  }
+});
+
+Deno.test("rate limit: preflights and unauthenticated requests never touch the limiter", async () => {
+  const { deps, state } = fakeDeps();
+  await handleApiRequest(apiRequest("OPTIONS", "/billers"), deps);
+  await handleApiRequest(apiRequest("GET", "/billers"), deps);
+  assertEquals(state.limited, []);
+});
+
+async function postOrder(deps: ApiDeps, patch: Record<string, unknown>): Promise<Response> {
+  return await handleApiRequest(
+    apiRequest("POST", "/payment-orders", {
+      token: await tokenFor(USER_A),
+      body: {
+        billerId: "ikeja-electric",
+        customerRef: "04521",
+        amountKobo: 1850000,
+        assetCode: "USDC",
+        stellarAddress: USER_A.address,
+        idempotencyKey: crypto.randomUUID(),
+        ...patch,
+      },
+    }),
+    deps,
+  );
+}
+
+Deno.test("bounds: amounts outside the minimum and maximum are refused in naira", async () => {
+  const { deps } = fakeDeps();
+  assertEquals((await postOrder(deps, { amountKobo: 5_000 })).status, 201);
+  assertEquals((await postOrder(deps, { amountKobo: 10_000_000 })).status, 201);
+
+  const low = await postOrder(deps, { amountKobo: 4_999 });
+  assertEquals(low.status, 400);
+  assertEquals(await low.json(), { error: "The smallest amount you can pay is ₦50.", code: "invalid_request" });
+  const high = await postOrder(deps, { amountKobo: 10_000_001 });
+  assertEquals(high.status, 400);
+  assertEquals(await high.json(), { error: "The most you can pay at once is ₦100,000.", code: "invalid_request" });
+  assertEquals((await postOrder(deps, { amountKobo: Number.MAX_SAFE_INTEGER })).status, 400);
+});
+
+Deno.test("bounds: customerRef accepts real-world formats and refuses the rest, on both routes", async () => {
+  const { deps } = fakeDeps();
+  const verify = async (customerRef: string) =>
+    (await handleApiRequest(
+      apiRequest("POST", "/bills/verify", {
+        token: await tokenFor(USER_A),
+        body: { billerId: "mtn", customerRef },
+      }),
+      deps,
+    )).status;
+  for (const ok of ["04521", "+234 801 234 5678", "0101-1602-14529", "WAEC/2026/001", " 45012345678 "]) {
+    assertEquals([await verify(ok), (await postOrder(deps, { customerRef: ok })).status], [200, 201], ok);
+  }
+  for (const bad of ["1".repeat(41), "<script>", "0452\n1", "0452\u0000", "٠٤٥٢١", "a;b", "---"]) {
+    assertEquals([await verify(bad), (await postOrder(deps, { customerRef: bad })).status], [400, 400], bad);
+  }
+});
+
+Deno.test("bounds: idempotencyKey is limited in length and characters", async () => {
+  const { deps } = fakeDeps();
+  assertEquals((await postOrder(deps, { idempotencyKey: "k".repeat(128) })).status, 201);
+  for (const bad of ["k".repeat(129), "a b", "a,b", "clé"]) {
+    assertEquals((await postOrder(deps, { idempotencyKey: bad })).status, 400, bad);
+  }
+});
+
+Deno.test("bounds: an oversized body is a 413, whether or not it declares its length", async () => {
+  const { deps } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const big = JSON.stringify({ billerId: "mtn", customerRef: "0801", junk: "x".repeat(10_000) });
+  const url = "http://localhost/functions/v1/api/bills/verify";
+  const headers = { authorization: `Bearer ${token}` };
+  const streamed = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode(big));
+      c.close();
+    },
+  });
+  for (const body of [big, streamed]) {
+    const res = await handleApiRequest(new Request(url, { method: "POST", headers, body }), deps);
+    assertEquals(res.status, 413);
+    assertEquals((await res.json()).code, "body_too_large");
+  }
+});
+
+Deno.test("an unexpected failure says so plainly and leaks nothing", async () => {
+  const { deps } = fakeDeps();
+  deps.listBillers = () => Promise.reject(new Error("password authentication failed for user postgres"));
+  const res = await handleApiRequest(apiRequest("GET", "/billers", { token: await tokenFor(USER_A) }), deps);
+  assertEquals(res.status, 500);
+  assertEquals(await res.json(), {
+    error: "Something went wrong on our side. Please try again in a moment.",
+    code: "internal",
+  });
+});
+
+Deno.test("POST /:id/onchain-confirmed: a late payment B cannot fail an order timely payment A just funded", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const { id, orderRefHex } = await createOrderFor(deps, token);
+  const row = state.orders.find((o) => o.id === id)!;
+  const a = "c1".repeat(32);
+  const b = "c2".repeat(32);
+  state.events.set(b, eventFor(orderRefHex, { ledgerClosedAt: new Date("2026-11-11T11:00:00.000Z") }));
+
+  // B's request reads the order as `quote`; A is recorded while B is still
+  // being verified on-chain.
+  const verify = deps.verifyOnchainPayment;
+  deps.getOrderForUser = () => Promise.resolve({ ...row });
+  deps.verifyOnchainPayment = async (hash, ref) => {
+    const payment = await verify(hash, ref);
+    row.status = "funded";
+    row.onchainTxHash = a;
+    return payment;
+  };
+
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${id}/onchain-confirmed`, { token, body: { txHash: b } }),
+    deps,
+  );
+  assertEquals(res.status, 200);
+  const updated = await res.json();
+  assertEquals([updated.status, updated.onchainTxHash], ["funded", a]);
+  assertEquals(state.calls, []);
+});
+
+Deno.test("POST /:id/onchain-confirmed: a payment under review is a clear 409, never settled", async () => {
+  const { deps, state } = fakeDeps();
+  const token = await tokenFor(USER_A);
+  const order = await createOrderFor(deps, token);
+  const txHash = "d1".repeat(32);
+  state.events.set(txHash, eventFor(order.orderRefHex));
+  deps.hasFinding = (id, hash) => Promise.resolve(id === order.id && hash === txHash);
+  const res = await handleApiRequest(
+    apiRequest("POST", `/payment-orders/${order.id}/onchain-confirmed`, { token, body: { txHash } }),
+    deps,
+  );
+  assertEquals(res.status, 409);
+  const body = await res.json();
+  assertEquals(body.code, "payment_under_review");
+  assert(body.error.includes("do not pay again"));
+  assertEquals(state.calls, []);
 });

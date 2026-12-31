@@ -192,3 +192,12 @@ Deno.test("a 200 with an empty body resolves to []", async () => {
   const rows = await client.select("payment_orders");
   assertEquals(rows, []);
 });
+
+Deno.test("rpc: POSTs the arguments to /rpc/<fn> and returns the raw result, false included", async () => {
+  const { calls, fetchImpl } = fakeFetch({ body: false });
+  const client = createPostgrestClient({ url: "https://abcdefgh.supabase.co", serviceRoleKey: "k", fetchImpl });
+  assertEquals(await client.rpc<boolean>("some_fn", { p_a: 1 }), false);
+  assertEquals(new URL(calls[0].url).pathname, "/rest/v1/rpc/some_fn");
+  assertEquals(calls[0].init.method, "POST");
+  assertEquals(calls[0].init.body, '{"p_a":1}');
+});

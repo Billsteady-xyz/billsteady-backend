@@ -19,15 +19,14 @@
 // access goes through `ApiDeps`, so the whole thing is testable with
 // in-memory fakes (see api-handler.test.ts). The real wiring lives in
 // supabase/functions/api/index.ts.
-import { type BillPaidEvent, orderRefToHex } from "./payment-event-indexer.ts";
-import {
-  type OrchestrationDeps,
-  handleConfirmedOnchainPayment,
-} from "./payment-orchestration.ts";
+import { CORS_HEADERS, json, readBoundedText, tooManyRequests } from "./http.ts";
+import type { OnchainPayment } from "./payment-event-indexer.ts";
+import type { OrchestrationDeps } from "./payment-orchestration.ts";
+import { confirmPayment } from "./payment-check.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
+import type { RateLimiter } from "./rate-limit.ts";
 import { verifySessionJwt } from "./supabase-jwt.ts";
 import { koboToAssetStroops, type NgnRates } from "./rates.ts";
-import { OrderRaceError } from "./errors.ts";
 
 export type AssetCode = "XLM" | "USDC";
 
@@ -94,6 +93,7 @@ export interface ApiStore {
   createOrder(input: CreateOrderInput): Promise<CreateOrderResult>;
   listOrders(userId: string, limit: number): Promise<PaymentOrder[]>;
   getOrderForUser(orderId: string, userId: string): Promise<PaymentOrder | null>;
+  hasFinding(orderId: string, txHash: string): Promise<boolean>;
   orchestration: OrchestrationDeps;
 }
 
@@ -103,12 +103,14 @@ export interface ApiDeps extends ApiStore {
    * every request so a GoTrue-issued token signed with the same secret is
    * not accepted. */
   jwtIssuer: string;
+  rateLimit: RateLimiter;
   now: () => Date;
   quoteTtlSeconds: number;
+  maxOrderAmountKobo: number;
   generateOrderRef: () => Uint8Array;
   verifyBillerCustomer(biller: Biller, customerRef: string): Promise<BillVerification>;
   getRates(): Promise<NgnRates>;
-  verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<BillPaidEvent>;
+  verifyOnchainPayment(txHash: string, expectedOrderRefHex?: string): Promise<OnchainPayment>;
   /** The SAC address (C...) `pay()` must use for a given asset. The handler
    * checks the on-chain event's token against this, so an amount in the
    * wrong asset (a worthless self-minted token, or XLM when USDC was
@@ -125,20 +127,6 @@ export class ApiError extends Error {
     super(message);
     this.name = "ApiError";
   }
-}
-
-const CORS_HEADERS: HeadersInit = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Max-Age": "86400",
-};
-
-function json(body: unknown, status: number): Response {
-  return new Response(
-    JSON.stringify(body, (_key, value) => (typeof value === "bigint" ? value.toString() : value)),
-    { status, headers: { "content-type": "application/json", ...CORS_HEADERS } },
-  );
 }
 
 /** BigInts are serialized as decimal strings, so `assetAmountStroops` is a
@@ -163,11 +151,31 @@ export function routePath(pathname: string): string {
   return pathname;
 }
 
+// --- input bounds ----------------------------------------------------------
+// Error text here reaches the user as written (the web app shows it), so it
+// says what to do in plain words.
+
+/** Every valid body is under 500 bytes. */
+const MAX_BODY_BYTES = 4_096;
+/** 50 naira: a floor against dust orders. */
+export const MIN_ORDER_AMOUNT_KOBO = 5_000;
+/** 100,000 naira: above any ordinary utility bill, and the most one order can
+ * lose while the contract is unaudited. MAX_ORDER_AMOUNT_KOBO overrides it. */
+export const DEFAULT_MAX_ORDER_AMOUNT_KOBO = 10_000_000;
+/** Meter, phone, smartcard and candidate numbers, with the separators people
+ * type. ASCII only, and at least one letter or digit. */
+const CUSTOMER_REF_RE = /^(?=.*[A-Za-z0-9])[A-Za-z0-9 +./_-]{1,40}$/;
+/** The web app sends a UUID. */
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
 async function readJson(req: Request): Promise<Record<string, unknown>> {
   let body: unknown;
   try {
-    body = await req.json();
-  } catch {
+    const text = await readBoundedText(req, MAX_BODY_BYTES);
+    if (text === null) throw new ApiError(413, "That request is too large.", "body_too_large");
+    body = JSON.parse(text);
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
     throw new ApiError(400, "invalid JSON body", "invalid_json");
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -184,10 +192,45 @@ function requireString(body: Record<string, unknown>, field: string): string {
   return value.trim();
 }
 
-function requirePositiveInt(body: Record<string, unknown>, field: string): number {
-  const value = body[field];
+function requireCustomerRef(body: Record<string, unknown>): string {
+  const value = typeof body.customerRef === "string" ? body.customerRef.trim() : "";
+  if (!value) {
+    throw new ApiError(400, "Enter the customer number for this bill.", "invalid_request");
+  }
+  if (!CUSTOMER_REF_RE.test(value)) {
+    throw new ApiError(
+      400,
+      "That customer number does not look right. Use up to 40 letters and numbers, as printed on your bill.",
+      "invalid_request",
+    );
+  }
+  return value;
+}
+
+function requireIdempotencyKey(body: Record<string, unknown>): string {
+  const value = requireString(body, "idempotencyKey");
+  if (!IDEMPOTENCY_KEY_RE.test(value)) {
+    throw new ApiError(400, "idempotencyKey must be 1-128 letters, digits, or . _ : -", "invalid_request");
+  }
+  return value;
+}
+
+/** For display only, e.g. "₦100,000":
+ * the comparison itself is on integer kobo. */
+function naira(kobo: number): string {
+  return `₦${(kobo / 100).toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+}
+
+function requireAmountKobo(body: Record<string, unknown>, maxKobo: number): number {
+  const value = body.amountKobo;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw new ApiError(400, `${field} must be a positive integer`, "invalid_request");
+    throw new ApiError(400, "Enter the amount you want to pay, in naira.", "invalid_request");
+  }
+  if (value < MIN_ORDER_AMOUNT_KOBO) {
+    throw new ApiError(400, `The smallest amount you can pay is ${naira(MIN_ORDER_AMOUNT_KOBO)}.`, "invalid_request");
+  }
+  if (value > maxKobo) {
+    throw new ApiError(400, `The most you can pay at once is ${naira(maxKobo)}.`, "invalid_request");
   }
   return value;
 }
@@ -226,8 +269,32 @@ async function authenticate(req: Request, secret: string, expectedIssuer: string
   if (!token) throw new ApiError(401, "missing bearer token", "unauthorized");
 
   const result = await verifySessionJwt(token, secret, expectedIssuer);
-  if (!result.ok) throw new ApiError(401, "invalid or expired session", "unauthorized");
+  if (!result.ok) throw new ApiError(401, "Your session has ended. Please sign in again.", "unauthorized");
   return { userId: result.claims.sub, stellarAddress: result.claims.stellar_address };
+}
+
+/**
+ * Requests per user per minute, counted separately for each group so heavy
+ * use of one route cannot starve another. Keyed by user id, which comes from
+ * the verified session and cannot be spoofed.
+ *
+ * `confirm` is generous on purpose: someone who has already paid and is
+ * retrying a flaky connection must not be locked out.
+ */
+const RATE_WINDOW_SECONDS = 60;
+const RATE_LIMITS = {
+  confirm: 120,
+  read: 120,
+  // Each of these costs a call to a third party (VTpass, CoinGecko).
+  verify: 20,
+  order: 20,
+} as const;
+
+function rateGroup(method: string, segments: string[]): keyof typeof RATE_LIMITS {
+  if (method !== "POST") return "read";
+  if (segments[2] === "onchain-confirmed") return "confirm";
+  if (segments[0] === "bills") return "verify";
+  return "order";
 }
 
 export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Response> {
@@ -239,6 +306,10 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     const user = await authenticate(req, deps.jwtSecret, deps.jwtIssuer);
     const url = new URL(req.url);
     const segments = routePath(url.pathname).split("/").filter(Boolean);
+
+    const group = rateGroup(req.method, segments);
+    const rate = await deps.rateLimit(`api:${group}:${user.userId}`, RATE_LIMITS[group], RATE_WINDOW_SECONDS);
+    if (!rate.allowed) return tooManyRequests(rate.retryAfterSeconds);
 
     // GET /billers
     if (req.method === "GET" && segments.length === 1 && segments[0] === "billers") {
@@ -260,9 +331,9 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     if (req.method === "POST" && segments.length === 2 && segments[0] === "bills" && segments[1] === "verify") {
       const body = await readJson(req);
       const serviceId = requireString(body, "billerId");
-      const customerRef = requireString(body, "customerRef");
+      const customerRef = requireCustomerRef(body);
       const biller = await deps.getBillerByServiceId(serviceId);
-      if (!biller) throw new ApiError(404, "unknown biller", "unknown_biller");
+      if (!biller) throw new ApiError(404, "We do not support that biller.", "unknown_biller");
 
       const verification = await deps.verifyBillerCustomer(biller, customerRef);
       return json(
@@ -282,8 +353,8 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     if (req.method === "POST" && segments.length === 1 && segments[0] === "payment-orders") {
       const body = await readJson(req);
       const serviceId = requireString(body, "billerId");
-      const customerRef = requireString(body, "customerRef");
-      const amountKobo = requirePositiveInt(body, "amountKobo");
+      const customerRef = requireCustomerRef(body);
+      const amountKobo = requireAmountKobo(body, deps.maxOrderAmountKobo);
       const assetCode = requireAsset(body);
       const stellarAddress = requireStellarAddress(body, "stellarAddress");
       // The session was issued only after the wallet signed a challenge, so
@@ -291,12 +362,12 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       // here would let an order be funded by a wallet its creator does not
       // control, and then settled for a biller of the creator's choosing.
       if (stellarAddress !== user.stellarAddress) {
-        throw new ApiError(400, "stellarAddress does not match the signed-in wallet", "address_mismatch");
+        throw new ApiError(400, "This wallet is not the one you signed in with. Sign in again with the wallet you want to pay from.", "address_mismatch");
       }
-      const idempotencyKey = requireString(body, "idempotencyKey");
+      const idempotencyKey = requireIdempotencyKey(body);
 
       const biller = await deps.getBillerByServiceId(serviceId);
-      if (!biller) throw new ApiError(404, "unknown biller", "unknown_biller");
+      if (!biller) throw new ApiError(404, "We do not support that biller.", "unknown_biller");
 
       const rates = await deps.getRates();
       const rateNgnPerAsset = assetCode === "XLM" ? rates.xlmToNgn : rates.usdcToNgn;
@@ -345,7 +416,7 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       }
 
       const order = await deps.getOrderForUser(orderId, user.userId);
-      if (!order) throw new ApiError(404, "order not found", "not_found");
+      if (!order) throw new ApiError(404, "We could not find that payment.", "not_found");
 
       // Idempotent short-circuit for orders that are already settled or
       // refunded. "quote" and "funded" both proceed: "funded" is the resume
@@ -359,52 +430,28 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
       // tx hash: a single transaction can carry several pay() ops (a batched
       // payment funding multiple orders), so the verifier is asked for the
       // event whose order_ref matches this order exactly.
-      const event = await deps.verifyOnchainPayment(txHash, order.orderRefHex);
+      //
+      // A resumed `funded` order is judged by the payment already on record,
+      // not by whichever hash this request names: a second payment must not
+      // change the outcome of the first.
+      const payment = await deps.verifyOnchainPayment(
+        order.status === "funded" && order.onchainTxHash ? order.onchainTxHash : txHash,
+        order.orderRefHex,
+      );
 
-      // The order_ref is the unguessable 32-byte link between this row and
-      // the on-chain call. Everything else below narrows the event to this
-      // exact payer/biller/asset; the amount check allows overpayment
-      // (rounding or a generous payer) but never underpayment.
-      if (orderRefToHex(event.orderRef) !== order.orderRefHex) {
-        throw new ApiError(400, "the on-chain payment does not match this order reference", "order_ref_mismatch");
-      }
-      if (event.billerId !== order.onchainBillerId) {
-        throw new ApiError(400, "the on-chain payment is for a different biller", "biller_mismatch");
-      }
-      if (event.payer !== order.stellarAddress) {
-        throw new ApiError(400, "the on-chain payment came from a different wallet", "payer_mismatch");
-      }
-      // The critical asset check: the amount alone is meaningless if it
-      // moved in the wrong token. Without this, a payer could settle an
-      // order with a worthless self-minted token and have a real bill paid
-      // on the merchant-of-record's money.
-      if (event.token !== deps.expectedTokenAddress(order.assetCode)) {
+      // Every check, the expiry rule, and the funded-before-settled ordering
+      // live in payment-check.ts, shared with the reconcile job. A
+      // settlement failure still returns the order: the on-chain payment is
+      // real, so the client must see `failed`, not a generic HTTP error. A
+      // lost race returns the winner's current order.
+      const result = await confirmPayment(order, payment, deps);
+      if (result.outcome === "rejected") throw new ApiError(400, result.message, result.code);
+      if (result.outcome === "held") {
         throw new ApiError(
-          400,
-          `the on-chain payment used the wrong asset: the order expects ${order.assetCode}`,
-          "asset_mismatch",
+          409,
+          "We received this payment and our team is checking it. Please do not pay again. Contact support with your transaction hash.",
+          "payment_under_review",
         );
-      }
-      if (event.amountStroops < order.assetAmountStroops) {
-        throw new ApiError(
-          400,
-          `underpaid: the quote requires ${order.assetAmountStroops} stroops, the payment was ${event.amountStroops}`,
-          "underpaid",
-        );
-      }
-
-      // Reuses the tested orchestrator, which marks the order funded before
-      // it ever calls the settler (see payment-orchestration.ts). A failure
-      // here still returns the order: the on-chain payment is real, so the
-      // client must see `failed`/`refunded`, not a generic HTTP error.
-      try {
-        await handleConfirmedOnchainPayment(event, txHash, deps.orchestration);
-      } catch (err) {
-        // Two confirmations of the same payment raced; the loser's
-        // conditional UPDATE matched no row. Returning the winner's current
-        // order is correct - and the loser must not call VTpass again,
-        // which is why this is handled here rather than retried.
-        if (!(err instanceof OrderRaceError)) throw err;
       }
 
       const updated = await deps.getOrderForUser(orderId, user.userId);
@@ -419,6 +466,6 @@ export async function handleApiRequest(req: Request, deps: ApiDeps): Promise<Res
     }
     // Never echo internal/database detail to the client.
     console.error("api: unhandled error", err instanceof Error ? err.message : err);
-    return json({ error: "internal error", code: "internal" }, 500);
+    return json({ error: "Something went wrong on our side. Please try again in a moment.", code: "internal" }, 500);
   }
 }

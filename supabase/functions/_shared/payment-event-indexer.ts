@@ -21,6 +21,13 @@ export interface BillPaidEvent {
   token: string; // C... SAC address of the asset that moved
 }
 
+/** A decoded event plus where and when it landed on-chain. The close time is
+ * what quote expiry is judged by (see payment-check.ts). */
+export interface OnchainPayment extends BillPaidEvent {
+  txHash: string;
+  ledgerClosedAt: Date;
+}
+
 /** Minimal shape of one entry from Stellar RPC's getEvents response - only
  * the fields this parser actually reads, not the full RPC type. */
 export interface RpcEventLike {
@@ -34,7 +41,9 @@ export function parseBillPaidEvent(event: RpcEventLike): BillPaidEvent | null {
   if (!Array.isArray(event.topic) || event.topic.length !== 3) return null;
   const [eventName, payer, billerId] = event.topic;
   if (eventName !== "bill_paid") return null;
-  if (typeof payer !== "string" || !payer.startsWith("G")) return null;
+  // C... is a contract wallet. Orders only ever belong to G... accounts, so
+  // such a payment is somebody else's - but it is readable, not malformed.
+  if (typeof payer !== "string" || !/^[GC]/.test(payer)) return null;
   if (typeof billerId !== "string") return null;
 
   const data = event.value;

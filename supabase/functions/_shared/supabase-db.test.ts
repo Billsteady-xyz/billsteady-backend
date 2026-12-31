@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { ApiError, type CreateOrderInput } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
-import { type PaymentOrderDbRow, createApiStore } from "./supabase-db.ts";
+import { createApiStore, createReconcileStore, type PaymentOrderDbRow } from "./supabase-db.ts";
 import { PostgrestError, type PostgrestClient } from "./supabase-rest.ts";
 
 interface RecordedCall {
@@ -36,6 +36,9 @@ function fakeClient(responses: Partial<Record<RecordedCall["method"], Responder>
       const call: RecordedCall = { method: "update", table, params, body: patch };
       calls.push(call);
       return ((await responses.update?.(call)) ?? []) as T[];
+    },
+    rpc<T>(fn: string) {
+      return Promise.resolve((fn === "count_open_payment_issues" ? 3 : null) as T);
     },
   };
 
@@ -224,13 +227,15 @@ Deno.test("listOrders: only the caller's orders, newest first, capped", async ()
   assertEquals(calls[0].params.user_id, `eq.${USER_ID}`);
   assertEquals(calls[0].params.order, "created_at.desc");
   assertEquals(calls[0].params.limit, 50);
+  assertEquals(calls[0].params.status, "neq.quote", "unpaid quotes must not crowd out payments");
 });
 
 Deno.test("orchestration: getOrderByOrderRefHex returns the VTpass service id, not the on-chain id", async () => {
-  const { client, calls } = fakeClient({ select: () => [orderRow()] });
+  const { client, calls } = fakeClient({ select: () => [orderRow({ onchain_tx_hash: "ab".repeat(32) })] });
   const store = createApiStore(client, { payViaVtpass: NO_PAY });
 
   const row = await store.orchestration.getOrderByOrderRefHex("11".repeat(32));
+  assertEquals(row?.onchainTxHash, "ab".repeat(32));
   assertEquals(row?.billerId, "ikeja-electric");
   assertEquals(row?.assetAmountStroops, 123333334n);
   assertEquals(calls[0].params.order_ref_hex, `eq.${"11".repeat(32)}`);
@@ -301,4 +306,109 @@ Deno.test("payViaVtpass is the injected implementation, called with the order ro
   const row = await store.orchestration.getOrderByOrderRefHex("11".repeat(32));
   await store.orchestration.payViaVtpass(row!);
   assertEquals(paidOrderId, orderRow().id);
+});
+
+// --- createReconcileStore ---------------------------------------------------
+
+Deno.test("reconcile store: looks orders up by ref in bounded batches", async () => {
+  const { client, calls } = fakeClient({ select: () => [orderRow()] });
+  const refs = Array.from({ length: 120 }, (_, i) => i.toString(16).padStart(64, "0"));
+  const orders = await createReconcileStore(client, "CROUTER").getOrdersByRefs(refs);
+  assertEquals(calls.length, 3);
+  assertEquals(calls[0].params.order_ref_hex, `in.(${refs.slice(0, 50).join(",")})`);
+  assertEquals(orders.length, 3);
+  assertEquals(orders[0].assetAmountStroops, 123333334n);
+});
+
+Deno.test("reconcile store: no refs means no query", async () => {
+  const { client, calls } = fakeClient();
+  assertEquals(await createReconcileStore(client, "CROUTER").getOrdersByRefs([]), []);
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("reconcile store: funded and stuck-paying lists filter by status and age, oldest first", async () => {
+  const { client, calls } = fakeClient({
+    select: (call) =>
+      call.params.status === "eq.paying" ? [{ id: "x", updated_at: "2026-11-11T10:00:00Z", onchain_tx_hash: "h" }] : [],
+  });
+  const store = createReconcileStore(client, "CROUTER");
+  const cutoff = new Date("2026-11-11T11:50:00.000Z");
+  await store.listFundedOrders(cutoff);
+  const stuck = await store.listStuckPaying(cutoff);
+  assertEquals(calls[0].params.status, "eq.funded");
+  assertEquals(calls[0].params.updated_at, "lt.2026-11-11T11:50:00.000Z");
+  assertEquals(calls[0].params.order, "updated_at.asc");
+  assertEquals(calls[1].params.updated_at, "lt.2026-11-11T11:50:00.000Z");
+  assertEquals(stuck, [{ id: "x", updatedAt: "2026-11-11T10:00:00Z", onchainTxHash: "h" }]);
+});
+
+Deno.test("reconcile store: a finding is inserted once and never overwrites the existing row", async () => {
+  const { client, calls } = fakeClient();
+  const store = createReconcileStore(client, "CROUTER");
+  await store.recordFinding({
+    kind: "duplicate_payment",
+    orderId: "o",
+    txHash: "ab",
+    payer: "G",
+    token: "C",
+    amountStroops: 12345678901234567890n,
+    reason: "r",
+  });
+  assertEquals(calls[0].table, "payment_findings");
+  assertEquals(calls[0].params.onConflict, "order_id,tx_hash,kind,token");
+  assertEquals(calls[0].params.resolution, "ignore-duplicates");
+  assertEquals(calls[0].body, {
+    kind: "duplicate_payment",
+    order_id: "o",
+    tx_hash: "ab",
+    payer: "G",
+    token: "C",
+    amount_stroops: "12345678901234567890",
+    reason: "r",
+  });
+  assertEquals(await store.countOpenIssues(), 3);
+});
+
+Deno.test("reconcile store: the cursor is one row per router", async () => {
+  const { client, calls } = fakeClient({ select: () => [{ cursor: "c1" }] });
+  const store = createReconcileStore(client, "CROUTER");
+  assertEquals(await store.loadCursor(), "c1");
+  assertEquals([calls[0].table, calls[0].params.router_contract_id], ["reconcile_state", "eq.CROUTER"]);
+  await store.saveCursor("c2");
+  assertEquals(calls[1].params.onConflict, "router_contract_id");
+  assertEquals(calls[1].params.resolution, "merge-duplicates");
+  const body = calls[1].body as Record<string, unknown>;
+  assertEquals([body.router_contract_id, body.cursor], ["CROUTER", "c2"]);
+  assert(Number.isFinite(Date.parse(String(body.updated_at))));
+  assertEquals(await createReconcileStore(fakeClient().client, "CROUTER").loadCursor(), null);
+});
+
+Deno.test("store: hasFinding looks at every finding for that payment, resolved or not", async () => {
+  const { client, calls } = fakeClient({ select: () => [{ id: 1 }] });
+  assertEquals(await createApiStore(client, { payViaVtpass: NO_PAY }).hasFinding("o", "h"), true);
+  assertEquals(calls[0].table, "payment_findings");
+  assertEquals(calls[0].params, { select: "id", order_id: "eq.o", tx_hash: "eq.h", limit: 1 });
+  assertEquals(await createApiStore(fakeClient().client, { payViaVtpass: NO_PAY }).hasFinding("o", "h"), false);
+});
+
+Deno.test("reconcile store: a scan gap is inserted once per router and range", async () => {
+  const { client, calls } = fakeClient();
+  await createReconcileStore(client, "CROUTER").recordScanGap({
+    kind: "malformed_events",
+    fromLedger: 5,
+    toLedger: 7,
+    eventCount: 2,
+    txHashes: ["ab"],
+  });
+  assertEquals(calls[0].table, "scan_gaps");
+  assertEquals(calls[0].params.onConflict, "router_contract_id,kind,from_ledger,to_ledger,tx_hashes");
+  assertEquals(calls[0].params.resolution, "ignore-duplicates");
+  assertEquals(calls[0].body, {
+    router_contract_id: "CROUTER",
+    kind: "malformed_events",
+    from_ledger: 5,
+    to_ledger: 7,
+    event_count: 2,
+    tx_hashes: ["ab"],
+  });
 });

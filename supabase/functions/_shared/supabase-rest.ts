@@ -71,6 +71,9 @@ export interface PostgrestClient {
   select<T>(table: string, params?: QueryParams): Promise<T[]>;
   insert<T>(table: string, rows: unknown, opts?: InsertOptions): Promise<T[]>;
   update<T>(table: string, params: QueryParams, patch: unknown): Promise<T[]>;
+  /** Calls a Postgres function. The result is whatever PostgREST returns for
+   * it: an array for a table-returning function, a bare value for a scalar. */
+  rpc<T>(fn: string, args: Record<string, unknown>, opts?: { timeoutMs?: number }): Promise<T>;
 }
 
 function toQueryString(params: QueryParams): string {
@@ -87,7 +90,7 @@ export function createPostgrestClient(config: PostgrestConfig): PostgrestClient 
   const base = `${config.url.replace(/\/+$/, "")}/rest/v1`;
   const doFetch = config.fetchImpl ?? fetch;
 
-  async function request<T>(method: string, path: string, body?: unknown, prefer?: string): Promise<T[]> {
+  async function request<T>(method: string, path: string, body?: unknown, prefer?: string, timeoutMs = 15_000): Promise<T[]> {
     const headers: Record<string, string> = {
       apikey: config.serviceRoleKey,
       Authorization: `Bearer ${config.serviceRoleKey}`,
@@ -99,7 +102,7 @@ export function createPostgrestClient(config: PostgrestConfig): PostgrestClient 
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
 
     const text = await res.text();
@@ -138,6 +141,10 @@ export function createPostgrestClient(config: PostgrestConfig): PostgrestClient 
 
     update<T>(table: string, params: QueryParams, patch: unknown): Promise<T[]> {
       return request<T>("PATCH", `/${table}${toQueryString(params)}`, patch, "return=representation");
+    },
+
+    async rpc<T>(fn: string, args: Record<string, unknown>, opts: { timeoutMs?: number } = {}): Promise<T> {
+      return await request<unknown>("POST", `/rpc/${fn}`, args, undefined, opts.timeoutMs) as T;
     },
   };
 }

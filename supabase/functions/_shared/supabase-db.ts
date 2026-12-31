@@ -29,6 +29,7 @@ import {
 } from "./api-handler.ts";
 import { OrderRaceError } from "./errors.ts";
 import type { OrchestrationDeps, PaymentOrderRow, VtpassPayResult } from "./payment-orchestration.ts";
+import type { ReconcileDeps } from "./reconcile.ts";
 import type { PaymentOrderStatus } from "./payment-order-state-machine.ts";
 import { type PostgrestClient, isUniqueViolation } from "./supabase-rest.ts";
 
@@ -194,6 +195,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
         amountKobo: Number(row.amount_kobo),
         assetCode: row.asset_code,
         assetAmountStroops: BigInt(row.asset_amount_stroops_text),
+        onchainTxHash: row.onchain_tx_hash,
       };
     },
 
@@ -276,7 +278,7 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
           // Not the idempotency key that collided - the only other UNIQUE
           // on this insert is order_ref, which is generated randomly. Treat
           // it as a conflict rather than retrying silently.
-          throw new ApiError(409, "order reference collision, please retry", "conflict");
+          throw new ApiError(409, "We could not create this payment. Please try again.", "conflict");
         }
         assertSameTerms(existing, input);
         return { order: existing, created: false };
@@ -287,6 +289,9 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
       const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
         select: ORDER_COLUMNS,
         user_id: `eq.${userId}`,
+        // Prices that were only looked at are not payments. Left in, fifty of
+        // them would push a paid bill or an owed refund out of the list.
+        status: "neq.quote",
         order: "created_at.desc",
         limit,
       });
@@ -303,7 +308,122 @@ export function createApiStore(client: PostgrestClient, opts: ApiStoreOptions): 
       return rows.length > 0 ? toPaymentOrder(rows[0]) : null;
     },
 
+    async hasFinding(orderId: string, txHash: string) {
+      const rows = await client.select("payment_findings", {
+        select: "id",
+        order_id: `eq.${orderId}`,
+        tx_hash: `eq.${txHash}`,
+        limit: 1,
+      });
+      return rows.length > 0;
+    },
+
     orchestration,
+  };
+}
+
+/** order_ref filters are 65 characters each and travel in the URL. */
+const REF_BATCH = 50;
+const RECONCILE_LIST_LIMIT = 500;
+
+export function createReconcileStore(
+  client: PostgrestClient,
+  routerContractId: string,
+): Pick<
+  ReconcileDeps,
+  | "loadCursor"
+  | "saveCursor"
+  | "getOrdersByRefs"
+  | "listFundedOrders"
+  | "listStuckPaying"
+  | "recordFinding"
+  | "recordScanGap"
+  | "countOpenIssues"
+> {
+  return {
+    async loadCursor() {
+      const rows = await client.select<{ cursor: string }>("reconcile_state", {
+        select: "cursor",
+        router_contract_id: `eq.${routerContractId}`,
+        limit: 1,
+      });
+      return rows[0]?.cursor ?? null;
+    },
+
+    async saveCursor(cursor) {
+      await client.insert("reconcile_state", {
+        router_contract_id: routerContractId,
+        cursor,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: "router_contract_id", resolution: "merge-duplicates" });
+    },
+
+    async getOrdersByRefs(refs) {
+      const orders: PaymentOrder[] = [];
+      for (let i = 0; i < refs.length; i += REF_BATCH) {
+        const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
+          select: ORDER_COLUMNS,
+          order_ref_hex: `in.(${refs.slice(i, i + REF_BATCH).join(",")})`,
+        });
+        orders.push(...rows.map(toPaymentOrder));
+      }
+      return orders;
+    },
+
+    async listFundedOrders(updatedBefore) {
+      const rows = await client.select<PaymentOrderDbRow>("payment_orders", {
+        select: ORDER_COLUMNS,
+        status: "eq.funded",
+        updated_at: `lt.${updatedBefore.toISOString()}`,
+        order: "updated_at.asc",
+        limit: RECONCILE_LIST_LIMIT,
+      });
+      return rows.map(toPaymentOrder);
+    },
+
+    async recordFinding(f) {
+      // ignore-duplicates: a finding someone already resolved stays resolved.
+      await client.insert("payment_findings", {
+        kind: f.kind,
+        order_id: f.orderId,
+        tx_hash: f.txHash,
+        payer: f.payer,
+        token: f.token,
+        amount_stroops: f.amountStroops.toString(),
+        reason: f.reason,
+      }, { onConflict: "order_id,tx_hash,kind,token", resolution: "ignore-duplicates" });
+    },
+
+    async recordScanGap(gap) {
+      await client.insert("scan_gaps", {
+        router_contract_id: routerContractId,
+        kind: gap.kind,
+        from_ledger: gap.fromLedger,
+        to_ledger: gap.toLedger,
+        event_count: gap.eventCount,
+        tx_hashes: gap.txHashes,
+      }, { onConflict: "router_contract_id,kind,from_ledger,to_ledger,tx_hashes", resolution: "ignore-duplicates" });
+    },
+
+    async countOpenIssues() {
+      const count = await client.rpc<unknown>("count_open_payment_issues", {});
+      if (typeof count !== "number") throw new Error("unexpected count_open_payment_issues result");
+      return count;
+    },
+
+    async listStuckPaying(updatedBefore) {
+      const rows = await client.select<{ id: string; updated_at: string; onchain_tx_hash: string | null }>(
+        "payment_orders",
+        {
+          select: "id,updated_at,onchain_tx_hash",
+          status: "eq.paying",
+          updated_at: `lt.${updatedBefore.toISOString()}`,
+          order: "updated_at.asc",
+          limit: RECONCILE_LIST_LIMIT,
+        },
+      );
+      return rows.map((r) => ({ id: r.id, updatedAt: r.updated_at, onchainTxHash: r.onchain_tx_hash }));
+    },
   };
 }
 
@@ -315,6 +435,6 @@ function assertSameTerms(existing: PaymentOrder, input: CreateOrderInput): void 
     existing.assetCode === input.assetCode &&
     existing.stellarAddress === input.stellarAddress;
   if (!same) {
-    throw new ApiError(409, "idempotency key reused with different terms", "idempotency_conflict");
+    throw new ApiError(409, "The details of this payment changed. Please start again to get a new price.", "idempotency_conflict");
   }
 }
